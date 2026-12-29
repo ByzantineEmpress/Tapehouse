@@ -17,6 +17,33 @@ import title_ai
 
 
 class VMTests(unittest.TestCase):
+    def test_frame_transport_round_trip(self):
+        raw = bytes(range(256)) * 32
+        pause = threading.Event()
+        for frame, paused, compress, code in [
+            (raw, False, True, b"f"),
+            (raw, True, True, b"p"),
+            (raw, False, False, b"F"),
+            (raw[:16], True, True, b"P"),  # Compression would increase the payload.
+        ]:
+            pause.clear()
+            stream = io.BytesIO()
+            b70.send_frame(stream, frame, len(frame), paused, compress)
+            b70.send_frame(stream, b"", len(frame), False, compress)
+            self.assertEqual(stream.getvalue()[:1], code)
+            stream.seek(0)
+            self.assertEqual(b70.read_frame(stream, len(frame), pause), frame)
+            self.assertEqual(pause.is_set(), paused)
+            self.assertEqual(b70.read_frame(stream, len(frame), pause), b"")
+
+    def test_bad_frame_fails_before_encoding(self):
+        stream = io.BytesIO()
+        b70.send_frame(stream, bytes(4096), 4096, False, True)
+        packed = stream.getvalue()
+        for data in [b"Fabc", b"f", b"f" + bytes(4), packed[:-1], packed]:
+            with self.assertRaises((EOFError, ValueError)):
+                b70.read_frame(io.BytesIO(data), 1024, threading.Event())
+
     def test_vm_is_optional_and_connection_uses_local_settings(self):
         with patch.object(b70, "HOST", ""), self.assertRaisesRegex(RuntimeError, "not configured"):
             b70.require_host()
@@ -55,13 +82,13 @@ class VMTests(unittest.TestCase):
             for length in (3, 1, 4):
                 pipeline = restoration.FramePipeline(model, read, dest, None, pool)
                 for i in range(length):
-                    prev, cur = cur, pipeline.step(prev, cur, i + 1 < length)
+                    prev, cur = cur, pipeline.step(prev, cur, length - i)
                 pipeline.drain()
             self.assertIsNone(cur)
             self.assertEqual(dest.tell(), 8 * 480 * 288 * 3 // 2)
             return dest.getvalue()
 
-        with ThreadPoolExecutor(2) as pool, patch.object(Path, "exists", return_value=True):
+        with ThreadPoolExecutor(3) as pool, patch.object(Path, "exists", return_value=True):
             self.assertEqual(render(None), render(pool))
 
     def test_vm_capture_skips_nvidia(self):

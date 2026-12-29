@@ -6,8 +6,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import cv2 as cv
 import numpy as np
 
 import app
@@ -181,6 +182,39 @@ class TapeTests(unittest.TestCase):
         self.assertEqual(restore.working_size(1920, 1080, 1920, True, bal), (1280, 720))
         self.assertEqual(restore.working_size(1920, 1080, 1440, True, bal), (960, 720))
         self.assertEqual(restore.working_size(1920, 1080, 1920, False, bal), (1920, 1080))
+
+    def test_detail_conversion_matches_float_reference(self):
+        values = np.arange(65536, dtype=np.uint16).view(np.float16).reshape(256, 256)
+        values[~np.isfinite(values)] = 0
+        out = np.stack([values, values.T, values[::-1]])
+        for dtype in (np.float16, np.float32):
+            channels = out.astype(dtype)
+            rgb = channels.astype(np.float32).transpose(1, 2, 0)
+            original = np.clip(rgb * 255 + 0.5, 0, 255).astype(np.uint8)
+            for size in ((256, 256), (128, 128), (174, 110)):
+                expected = cv.resize(original, size, interpolation=cv.INTER_AREA)
+                np.testing.assert_array_equal(restore.detail_rgb(channels, size), expected)
+            for invalid in (np.nan, np.inf, -np.inf):
+                channels[2, -1, -1] = invalid
+                with self.assertRaisesRegex(RuntimeError, "detail boost failed"):
+                    restore.detail_rgb(channels, (128, 128))
+
+    def test_model_inputs_match_original_precision(self):
+        y = np.tile(np.arange(256, dtype=np.uint8), (194, 1))
+        uv = np.full((97, 128), 128, dtype=np.uint8)
+        with patch.object(Path, "exists", return_value=True):
+            net = Mock()
+            net.run.side_effect = lambda _, data: [data["input"]]
+            denoiser = restore.NeuralDenoiser(256, 194, compile_net=lambda *_: net)
+            booster = restore.DetailBooster(256, 194, 256, 194, 0.38, compile_net=lambda *_: net)
+        denoiser(y)
+        expected = (y.astype("f") * (1 / 255)).astype(np.float16)
+        np.testing.assert_array_equal(denoiser.tensor[0, 0, :194], expected)
+        np.testing.assert_array_equal(denoiser.tensor[0, 0, -1], expected[-1])
+        base, tensor = booster.infer(y, uv, uv)
+        small = cv.resize(base, (booster.sw, booster.sh), interpolation=cv.INTER_AREA)
+        expected = small.astype(np.float16) * np.float16(1 / 255)
+        np.testing.assert_array_equal(tensor, expected.transpose(2, 0, 1))
 
     def test_upscaler_specs_and_persistence(self):
         self.assertEqual(set(e.UPSCALERS), set(restore.UPSCALER_SPECS))

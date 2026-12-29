@@ -64,6 +64,7 @@ UPSCALERS = [
     "Nomos8kSC (natural texture)",
     "UltraSharp (crisp edges)",
     "Remacri (soft photo)",
+    "VHS2HD (tape cleanup)",
 ]
 HISS = {"Gentle": 6, "Moderate": 9, "Off": 0}
 

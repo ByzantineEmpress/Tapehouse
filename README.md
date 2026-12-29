@@ -34,7 +34,13 @@ If WinGet is unavailable, install [64-bit Python 3.14](https://www.python.org/do
 
 Fast restoration uses CPU filters and skips neural models. **No picture filters** is the lightest option. For AI restoration on a compatible DirectML GPU, install [7-Zip](https://www.7-zip.org/), then open **Hardware → Install AI**. After setup choose **Recording and cleanup → AI restoration**. Try a short preview before processing a full tape. If the driver or GPU cannot run the models, switch to Fast.
 
-The optional installer downloads and verifies [DRUNet](https://github.com/AmusementClub/vs-mlrt/releases/tag/model-20211209) and Real-ESRGAN. To add Nomos8kSC, UltraSharp and Remacri after that, run `.venv\Scripts\python.exe setup_local.py upscalers` from the project folder.
+The optional installer downloads and verifies [DRUNet](https://github.com/AmusementClub/vs-mlrt/releases/tag/model-20211209) and Real-ESRGAN. Real-ESRGAN remains the default. To try the slower VHS-specific model, choose **Hardware → Install VHS2HD** after installing AI, or run `.venv\Scripts\python.exe setup_local.py vhs2hd`. To install all extra models including Nomos8kSC, UltraSharp and Remacri, run `.venv\Scripts\python.exe setup_local.py upscalers`. If using an [SSH worker](#optional-ssh-worker), repeat the worker installation after adding models.
+
+### Choosing a restoration method
+
+- **Wavy vertical edges or rolling frames** — Check tracking and playback stability first. Where available, try a deck with time base correction. Keep an untouched master. For preservation, consider a lossless capture at the original field rate and import that file. The [Canadian Conservation Institute VHS digitization guide](https://www.canada.ca/en/conservation-institute/services/conservation-preservation-publications/technical-bulletins/digitization-vhs-video-tapes.html) covers signal correction and archival formats.
+- **Noise or soft faces** — Start with AI restoration, Light or Balanced cleanup and Subtle detail boost. Compare a moving face, lettering and a dark area in the same scene. If features change, shimmer or look waxy, reduce detail or turn it off.
+- **Halos, ghosting or patterned noise** — Try **VHS2HD (tape cleanup)** under AI upscaler with detail boost enabled. The model was tuned primarily for PAL material. Check a short preview against Real-ESRGAN at the same strength, especially on NTSC recordings. An upscaler estimates texture and can make false detail look convincing.
 
 ## First tape
 
@@ -134,7 +140,7 @@ For multi-disc archives, copy every volume in one set into one new folder on a c
 
 ## Optional SSH worker
 
-Use this option to move picture restoration to another Linux machine or VM. The Windows PC handles capture, audio and assembly. Raw frames go over SSH. Both computers must stay awake and a fast local network helps. The worker uses CPU encoding and temporary space in `/dev/shm`.
+Use this option to move picture restoration to another Linux machine or VM. The Windows PC handles capture, audio and assembly. Frames travel over SSH with lossless compression when it reduces the payload. Both computers must stay awake and a fast local network helps. The worker uses CPU encoding and temporary space in `/dev/shm`.
 
 1. Set up OpenSSH key access and verify the host identity. Install `uv`, FFmpeg and ffprobe on the Linux host. For AI, first install the models on Windows. OpenVINO uses the first available GPU or falls back to its CPU device if no GPU is listed. Set `openvino_device` to a specific available device such as `CPU` or `GPU.0` to override this.
 2. Copy `tapehouse.local.example.json` to `tapehouse.local.json`, set `ssh_host` to your SSH alias or `user@host`, and restart Tapehouse. Existing `b70_host` settings still work. Git ignores this local file.
@@ -157,3 +163,5 @@ $env:TAPEHOUSE_INTEGRATION = '1'
 ## License
 
 Tapehouse is licensed under the [GNU General Public License v3.0](LICENSE).
+
+Model weights are downloaded separately. [2x VHS2HD RealPLKSR](https://openmodeldb.info/models/2x-VHS2HD) by asterixcool (starinspace) and [kortique’s Photoview-AI ONNX conversion](https://huggingface.co/kortique/photoview-ai-models) use [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The installer renames the input tensor and converts the model to FP16. The adapted weights retain the same license.

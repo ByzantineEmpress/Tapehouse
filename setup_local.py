@@ -20,6 +20,12 @@ DETAIL_URL = (
 DETAIL_SHA = "1940a93ee08283a0a7286183186357b1688fe9fa8ede74604b424586aaddf112"
 EXTRA_UPSCALERS = [
     (
+        "vhs2hd-fp16.onnx",
+        "https://huggingface.co/kortique/photoview-ai-models/resolve/db2b050bcecf5c9b9398b92dd4fba38f573c9ae6/permissive/2xVHS2HD-RealPLKSR.onnx",
+        "beeb4ef3a2fc0e0f8660310bebf18a22ef7a387c352e1630526b14cef0729faa",
+        True,
+    ),
+    (
         "nomos8k-sc-x4-fp16.onnx",
         "https://huggingface.co/crj/dl-ws/resolve/main/nomos8k_sc_x4.onnx",
         "2331f1186d98b65564b84e0d84f1bf4b932db4071f1683311adcec4666e5046b",
@@ -93,12 +99,14 @@ def prepare_detail_model():
     raw.unlink(missing_ok=True)
 
 
-def prepare_upscalers():
+def prepare_upscalers(only=None):
     """Download and verify optional OpenModelDB FP16 ONNX upscalers for DirectML."""
     import onnx
     from onnxconverter_common import float16
 
     for out_name, url, sha, convert_fp16 in EXTRA_UPSCALERS:
+        if only and out_name != only:
+            continue
         target = TOOLS / out_name
         if target.exists():
             continue
@@ -108,11 +116,18 @@ def prepare_upscalers():
             tmp.unlink(missing_ok=True)
             raise RuntimeError(f"Unexpected checksum for {out_name}.")
         net = onnx.load(tmp)
+        if out_name == "vhs2hd-fp16.onnx":
+            # Adapt the Photoview-AI export to Tapehouse's shared ONNX input name.
+            for node in net.graph.node:
+                for i, name in enumerate(node.input):
+                    if name == "image":
+                        node.input[i] = "input"
+            net.graph.input[0].name = "input"
         if convert_fp16:
             net = float16.convert_float_to_float16(net, keep_io_types=False)
         onnx.checker.check_model(net)
-        onnx.save(net, target)
-        tmp.unlink(missing_ok=True)
+        onnx.save(net, tmp)
+        tmp.replace(target)
 
 
 def shortcut():
@@ -176,5 +191,7 @@ if __name__ == "__main__":
         prepare_detail_model()
     elif sys.argv[1:] == ["upscalers"]:
         prepare_upscalers()
+    elif sys.argv[1:] == ["vhs2hd"]:
+        prepare_upscalers("vhs2hd-fp16.onnx")
     else:
         setup()

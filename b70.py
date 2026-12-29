@@ -4,11 +4,13 @@ import contextlib
 import hashlib
 import json
 import re
+import struct
 import subprocess as sp
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 import engine
@@ -156,6 +158,51 @@ def accept_segment(stream, msg, work_dir, state, save_state, params):
     save_state()
 
 
+def send_frame(stream, raw, size, paused, compress):
+    if len(raw) != size:
+        stream.write(b"E")
+    else:
+        code = b"P" if paused else b"F"
+        # Keep frames independent so a resume needs no previous decoder state.
+        packed = zlib.compress(raw, 1) if compress else None
+        if packed and len(packed) + 4 < size:
+            stream.write(code.lower() + struct.pack("<I", len(packed)))
+            stream.write(packed)
+        else:
+            stream.write(code)
+            stream.write(raw)
+    stream.flush()
+
+
+def read_frame(source, size, pause):
+    code = source.read(1)
+    if code == b"E":
+        return b""
+    if code in (b"P", b"p"):
+        pause.set()
+    if code in (b"f", b"p"):
+        header = source.read(4)
+        if len(header) != 4:
+            raise EOFError("Truncated frame header.")
+        length = struct.unpack("<I", header)[0]
+        if not 0 < length < size:
+            raise ValueError("Invalid compressed frame size.")
+        packed = source.read(length)
+        if len(packed) != length:
+            raise EOFError("Truncated compressed frame.")
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(packed, size + 1)
+        if not decoder.eof or decoder.unused_data:
+            raise ValueError("Incomplete or oversized compressed frame.")
+    elif code in (b"F", b"P"):
+        raw = source.read(size)
+    else:
+        raise EOFError("Missing frame header.")
+    if len(raw) != size:
+        raise EOFError("Incomplete input frame.")
+    return raw
+
+
 def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, params):
     from restoration import check
 
@@ -200,9 +247,8 @@ def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, pa
                     kind = msg["type"]
                     if kind == "frame":
                         raw = src.read(size)
-                        code = b"P" if pause is not None and pause.is_set() else b"F"
-                        proc.stdin.write(code + raw if len(raw) == size else b"E")
-                        proc.stdin.flush()
+                        paused = pause is not None and pause.is_set()
+                        send_frame(proc.stdin, raw, size, paused, msg.get("compression") == "zlib")
                     elif kind == "progress":
                         event = msg["event"]
                         emit({**event, "title": "SSH worker  ·  " + event["title"]})
@@ -275,16 +321,8 @@ def worker():
     class Frames:
         def read(self, size):
             with output_lock:
-                send(out, {"type": "frame"})
-            code = source.read(1)
-            if code == b"E":
-                return b""
-            if code == b"P":
-                pause.set()
-            raw = source.read(size)
-            if code not in (b"P", b"F") or len(raw) != size:
-                raise EOFError("Incomplete input frame.")
-            return raw
+                send(out, {"type": "frame", "compression": "zlib"})
+            return read_frame(source, size, pause)
 
     def emit(event):
         with output_lock:

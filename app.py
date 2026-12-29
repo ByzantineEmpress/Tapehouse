@@ -626,24 +626,33 @@ class Window(QMainWindow):
         ui.addLayout(row(check, (report, 1)))
         ui.addWidget(divider())
         ui.addWidget(label("Optional AI restoration", "heading"))
-        ai_status = label(
-            "Models installed. Select AI restoration in Recording and cleanup."
-            if ai_available()
-            else "Fast restoration works on the CPU. AI needs 7-Zip for setup and a DirectML GPU. "
-            "Install AI downloads the denoiser and Real-ESRGAN.",
-            "hint",
-            True,
-        )
+        ai_status = label("", "hint", True)
         ui.addWidget(ai_status)
 
+        def refresh_models():
+            ready = ai_available()
+            extra = (eng.TOOLS / "vhs2hd-fp16.onnx").is_file()
+            install.setText("Install VHS2HD" if ready else "Install AI")
+            install.setVisible(not (ready and extra))
+            if not ready:
+                ai_status.setText(
+                    "Fast restoration works on the CPU. AI needs 7-Zip for setup and a DirectML GPU. "
+                    "Install AI downloads the denoiser and Real-ESRGAN."
+                )
+            elif not extra:
+                ai_status.setText(
+                    "AI installed. Optional VHS2HD targets tape noise and halos. "
+                    "It runs slower than Real-ESRGAN. Try a short preview first."
+                )
+            else:
+                ai_status.setText("AI and VHS2HD installed. Choose your upscaler in Recording and cleanup.")
+
         def setup_ai():
-            self.install_ai()
-            if ai_available():
-                install.hide()
-                ai_status.setText("Models installed. Select AI restoration in Recording and cleanup.")
+            self.install_ai("vhs2hd" if ai_available() else "ai")
+            refresh_models()
 
         install = button("Install AI", setup_ai)
-        install.setVisible(not ai_available())
+        refresh_models()
         ui.addLayout(
             row(install, None, button("Cancel", dlg.reject), button("Save", dlg.accept, "check", "main"))
         )
@@ -656,7 +665,7 @@ class Window(QMainWindow):
             self.size_summary()
         dlg.deleteLater()
 
-    def install_ai(self):
+    def install_ai(self, package="ai"):
         dlg = QDialog(self)
         dlg.setWindowTitle("Install AI restoration")
         dlg.setFixedWidth(440)
@@ -672,15 +681,22 @@ class Window(QMainWindow):
         process.setProcessChannelMode(QProcess.MergedChannels)
         process.finished.connect(dlg.accept)
         process.errorOccurred.connect(dlg.accept)
-        process.start(str(BASE / ".venv/Scripts/python.exe"), [str(BASE / "setup_local.py"), "ai"])
+        process.start(str(BASE / ".venv/Scripts/python.exe"), [str(BASE / "setup_local.py"), package])
         if not dlg.exec():
             process.kill()
             process.waitForFinished()
-        elif process.exitCode() or not ai_available():
+        elif process.exitCode() or not ai_available() or (
+            package == "vhs2hd" and not (eng.TOOLS / "vhs2hd-fp16.onnx").is_file()
+        ):
             log = bytes(process.readAll()).decode(errors="replace")
             QMessageBox.warning(self, "AI setup failed", log[-550:] or process.errorString())
         else:
-            QMessageBox.information(self, "AI installed", "Select AI restoration under Recording and cleanup.")
+            message = "Select AI restoration under Recording and cleanup."
+            if package == "vhs2hd":
+                message = "Choose VHS2HD under AI upscaler with detail boost enabled."
+                if b70.HOST:
+                    message += " Run the SSH worker installer again before using it remotely."
+            QMessageBox.information(self, "AI installed", message)
         dlg.deleteLater()
 
     def size_summary(self):

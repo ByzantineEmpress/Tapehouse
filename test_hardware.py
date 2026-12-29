@@ -56,6 +56,41 @@ class HardwareTests(unittest.TestCase):
                 w.close()
                 qt.processEvents()
 
+    def test_optional_upscaler_install_is_separate(self):
+        qt = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = QSettings(str(Path(tmp) / "prefs.ini"), QSettings.IniFormat)
+            prefs.setValue("folder", tmp)
+            installed = []
+
+            def install(package):
+                installed.append(package)
+                if package == "vhs2hd":
+                    (Path(tmp) / "vhs2hd-fp16.onnx").touch()
+
+            def click_install(dialog):
+                buttons = dialog.findChildren(app.QPushButton)
+                button = next(widget for widget in buttons if widget.text() == "Install AI")
+                button.click()
+                self.assertEqual(button.text(), "Install VHS2HD")
+                button.click()
+                self.assertTrue(button.isHidden())
+                return 0
+
+            with (
+                patch.object(app, "QSettings", return_value=prefs),
+                patch.object(engine, "devices", return_value=([], [])),
+                patch.object(engine, "TOOLS", Path(tmp)),
+                patch.object(app, "ai_available", side_effect=lambda: "ai" in installed),
+                patch.object(app.QDialog, "exec", click_install),
+            ):
+                window = app.Window()
+                window.install_ai = install
+                window.hardware()
+                self.assertEqual(installed, ["ai", "vhs2hd"])
+                window.close()
+                qt.processEvents()
+
     def test_mjpeg_silent_and_negotiated_timing(self):
         self.assertEqual(engine.matching_audio("Capture", ["Built-in microphone"]), "")
         cfg = engine.Settings(video="Camera", input_type="MJPEG", audio=engine.SILENT)

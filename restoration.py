@@ -10,6 +10,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import cv2 as cv
@@ -28,6 +29,7 @@ UPSCALER_SPECS = {
     "Nomos8kSC (natural texture)": (TOOLS / "nomos8k-sc-x4-fp16.onnx", 0.375),
     "UltraSharp (crisp edges)": (TOOLS / "4x-ultrasharp-fp16.onnx", 0.375),
     "Remacri (soft photo)": (TOOLS / "4x-remacri-fp16.onnx", 0.375),
+    "VHS2HD (tape cleanup)": (TOOLS / "vhs2hd-fp16.onnx", 0.50),
 }
 cv.setNumThreads(3)
 
@@ -77,34 +79,44 @@ PROFILES = {
 }
 
 
+@lru_cache
+def _balance_thresholds():
+    # Differences between byte samples are integers. Preserve the original float32 cutoff.
+    return np.ceil(np.arange(256, dtype=np.float32) * 0.45).astype(np.uint8)
+
+
 def remove_dropouts(y, thresh=12.0):
     """Remove thin (1-3 px tall) horizontal VHS dropout/comet streaks without nibbling rail edges."""
-    yf = y.astype(np.float32)
-    h = yf.shape[0]
+    h = y.shape[0]
     if h < 8:
         return y
-    pad = np.pad(yf, ((3, 3), (0, 0)), mode="edge")
+    pad = cv.copyMakeBorder(y, 3, 3, 0, 0, cv.BORDER_REPLICATE)
     mask_all = np.zeros_like(y, dtype=np.uint8)
-    rep = yf.copy()
+    rep = y.copy()
     for r in (1, 2, 3):
         up, dn = pad[3 - r : 3 - r + h], pad[3 + r : 3 + r + h]
-        du, dd = yf - up, yf - dn
-        same = (du * dd) > 0
-        # Reject asymmetric rail/board step edges where one side matches the pixel much more closely
-        balanced = (np.minimum(np.abs(du), np.abs(dd)) >= 0.45 * np.maximum(np.abs(du), np.abs(dd)))
-        mag = np.minimum(np.abs(du), np.abs(dd))
-        spike = (same & balanced & (mag > (thresh + (r - 1) * 3.0))).astype(np.uint8)
+        du, dd = cv.absdiff(y, up), cv.absdiff(y, dn)
+        mag = cv.min(du, dd)
+        # Both neighbors must lie on the same side and pass the edge-balance test.
+        same = (y > up) == (y > dn)
+        balanced = mag >= cv.LUT(cv.max(du, dd), _balance_thresholds())
+        candidates = same & balanced
+        spike = (candidates & (mag > (thresh + (r - 1) * 3.0))).view(np.uint8)
         horiz = cv.morphologyEx(spike, cv.MORPH_OPEN, np.ones((1, 4 if r == 1 else 6), np.uint8))
         thick = cv.morphologyEx(horiz, cv.MORPH_OPEN, np.ones((2 * r + 1, 1), np.uint8))
         thin = ((horiz > 0) & (thick == 0)).astype(np.uint8)
         if r == 1:
-            thin |= (same & balanced & (mag > thresh + 14.0)).astype(np.uint8)
-        new_px = (thin > 0) & (mask_all == 0)
-        rep = np.where(new_px, 0.5 * (up + dn), rep)
+            thin |= (candidates & (mag > thresh + 14.0)).view(np.uint8)
+        new_px = thin & (mask_all == 0)
+        # A quarter-unit bias rounds half-integer averages up, even with ties-to-even.
+        average = cv.addWeighted(up, 0.5, dn, 0.5, 0.25)
+        if r == 1:
+            adjacent = average
+        cv.copyTo(average, new_px, rep)
         mask_all |= thin
     tail = cv.dilate(mask_all, np.ones((1, 3), np.uint8)) & (mask_all == 0)
-    rep = np.where(tail > 0, 0.5 * (pad[2:-4] + pad[4:-2]), rep)
-    return np.clip(rep + 0.5, 0, 255).astype(np.uint8)
+    cv.copyTo(adjacent, tail, rep)
+    return rep
 
 
 def dehalo_mild(y, strength=0.72):
@@ -244,8 +256,40 @@ def clamp_sr_halos(base_rgb, sr_rgb, mix):
     ).astype(np.uint8)
 
 
+@lru_cache
+def _half_to_byte():
+    """Every possible float16 output, with a separate sentinel for NaN and infinity."""
+    values = np.arange(65536, dtype=np.uint16).view(np.float16).astype(np.float32)
+    finite = np.isfinite(values)
+    table = np.full(65536, 256, np.uint16)
+    table[finite] = np.clip(values[finite] * 255.0 + 0.5, 0, 255).astype(np.uint16)
+    return table
+
+
+def detail_rgb(out, size):
+    # Keep the network's planar layout through conversion. For exact 2:1 area
+    # reduction OpenCV uses the same rounded four-pixel sum for one or three channels.
+    if out.dtype == np.float16:
+        halve = out.shape[1:] == (2 * size[1], 2 * size[0])
+        planes = []
+        for channel in out:
+            values = cv.LUT(channel.view(np.uint16), _half_to_byte())
+            if cv.minMaxLoc(values)[1] > 255:
+                raise RuntimeError("GPU detail boost failed. Set AI detail boost to Off.")
+            plane = cv.convertScaleAbs(values)
+            planes.append(cv.resize(plane, size, interpolation=cv.INTER_AREA) if halve else plane)
+        rgb = cv.merge(planes)
+        if halve:
+            return rgb
+    else:
+        if not np.isfinite(out).all():
+            raise RuntimeError("GPU detail boost failed. Set AI detail boost to Off.")
+        rgb = np.clip(out.astype(np.float32).transpose(1, 2, 0) * 255 + 0.5, 0, 255).astype(np.uint8)
+    return cv.resize(rgb, size, interpolation=cv.INTER_AREA)
+
+
 class DetailBooster:
-    """Half-precision 4× ONNX upscaler with halo clamping and fast temporal delta stabilization."""
+    """Half-precision ONNX upscaler with halo clamping and temporal delta stabilization."""
 
     def __init__(self, rw, rh, out_w, out_h, mix, upscaler=None, compile_net=None):
         name = upscaler if upscaler in UPSCALER_SPECS else engine.UPSCALERS[0]
@@ -260,6 +304,7 @@ class DetailBooster:
         self.sw = max(128, round(rw * scale_in / 2) * 2)
         self.sh = max(96, round(rh * scale_in / 2) * 2)
         self.mix = float(mix)
+        self.input_lut = (np.arange(256, dtype=np.float16) * np.float16(1 / 255)).view(np.uint16)
         # Compute flow and warp temporal detail delta at quarter output res (~9x faster than full-res).
         self.flow_size = (max(80, out_w // 4), max(60, out_h // 4))
         self.flow = cv.DISOpticalFlow_create(cv.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
@@ -301,17 +346,14 @@ class DetailBooster:
         yuv = np.concatenate([y.ravel(), u.ravel(), v.ravel()]).reshape(self.rh * 3 // 2, self.rw)
         base_rgb = cv.cvtColor(yuv, cv.COLOR_YUV2RGB_I420)
         small = cv.resize(base_rgb, (self.sw, self.sh), interpolation=cv.INTER_AREA)
-        x = np.transpose(small.astype(np.float16) * np.float16(1.0 / 255.0), (2, 0, 1))[None]
+        x = np.empty((1, 3, self.sh, self.sw), dtype=np.float16)
+        for i, plane in enumerate(cv.split(small)):
+            cv.LUT(plane, self.input_lut, dst=x[0, i].view(np.uint16))
         out = self.net.run(None, {"input": x})[0][0]
         return base_rgb, out
 
     def finish(self, base_rgb, out):
-        if not np.isfinite(out).all():
-            raise RuntimeError("GPU detail boost failed. Set AI detail boost to Off.")
-        sr = np.clip(np.transpose(out.astype(np.float32), (1, 2, 0)) * 255.0 + 0.5, 0, 255).astype(
-            np.uint8
-        )
-        sr_out = cv.resize(sr, (self.out_w, self.out_h), interpolation=cv.INTER_AREA)
+        sr_out = detail_rgb(out, (self.out_w, self.out_h))
         base_out = (
             base_rgb
             if (self.rw == self.out_w and self.rh == self.out_h)
@@ -576,6 +618,7 @@ class NeuralDenoiser:
         padded = (h + 7) // 8 * 8
         self.mix = mix
         self.tensor = np.full((1, 2, padded, w), sigma / 255, dtype=np.float16)
+        self.input_lut = (np.arange(256, dtype=np.float32) * (1 / 255)).astype(np.float16).view(np.uint16)
         if compile_net:
             self.net = compile_net(MODEL, self.tensor.shape)
             return
@@ -593,7 +636,7 @@ class NeuralDenoiser:
 
     def __call__(self, y):
         h = len(y)
-        self.tensor[0, 0, :h] = y.astype("f") * (1 / 255)
+        cv.LUT(y, self.input_lut, dst=self.tensor[0, 0, :h].view(np.uint16))
         self.tensor[0, 0, h:] = self.tensor[0, 0, h - 1]
         clean = self.net.run(None, {"input": self.tensor})[0][0, 0, :h].astype("f")
         if not np.isfinite(clean).all():
@@ -618,7 +661,7 @@ def align_rows(y, reference):
     ref = b[:, margin:-margin]
     costs = np.stack(
         [
-            cv.absdiff(ref, a[:, margin + k : w // 2 - margin + k]).mean(1)
+            cv.absdiff(ref, a[:, margin + k : w // 2 - margin + k]).sum(1, dtype=np.int32) / ref.shape[1]
             for k in range(-margin, margin + 1)
         ]
     )
@@ -1253,23 +1296,27 @@ class FramePipeline:
     def __init__(self, model, read, dest, levels, pool):
         self.model, self.read, self.dest = model, read, dest
         self.levels, self.pool = levels, pool
-        self.pending = self.writing = None
+        self.pending = self.writing = self.prefetched = None
 
-    def prepare(self, prev, cur):
-        nxt = self.read()
+    def prepare(self, prev, cur, remaining):
+        nxt = self.prefetched.result() if self.prefetched else self.read()
+        # Overlap the next transfer with motion repair. Keep exactly one reader
+        # and never request a frame the serial pipeline would skip at a boundary.
+        if remaining > 1 and nxt is not None:
+            self.prefetched = self.pool.submit(self.read)
         return nxt, self.model.prepare(prev, cur, nxt)
 
     def write(self, result):
         self.dest.write(self.model.finish(result))
 
-    def step(self, prev, cur, more):
+    def step(self, prev, cur, remaining):
         if self.pool is None:
             nxt = self.read()
             self.dest.write(self.model.repair(prev, cur, nxt, self.levels) if self.model else cur)
             return nxt
-        nxt, prepared = self.pending.result() if self.pending else self.prepare(prev, cur)
-        if more and nxt is not None:
-            self.pending = self.pool.submit(self.prepare, cur, nxt)
+        nxt, prepared = self.pending.result() if self.pending else self.prepare(prev, cur, remaining)
+        if remaining > 1 and nxt is not None:
+            self.pending = self.pool.submit(self.prepare, cur, nxt, remaining - 1)
         result = self.model.infer(prepared, self.levels)
         self.drain()
         self.writing = self.pool.submit(self.write, result)
@@ -1390,12 +1437,12 @@ def render_video(
                 seg_frames = 0
                 paused = False
                 overlap = compile_net is not None and model and (model.neural or model.detail)
-                workers = ThreadPoolExecutor(2) if overlap else contextlib.nullcontext()
+                workers = ThreadPoolExecutor(3) if overlap else contextlib.nullcontext()
                 with pipe(write_args, True) as dest, workers as pool:
                     pipeline = FramePipeline(model, read_frame, dest, levels, pool)
                     while cur is not None and seg_frames < seg_target:
                         check(stop)
-                        nxt = pipeline.step(prev, cur, seg_frames + 1 < seg_target)
+                        nxt = pipeline.step(prev, cur, seg_target - seg_frames)
                         prev, cur = cur, nxt
                         seg_frames += 1
                         done_frames += 1
