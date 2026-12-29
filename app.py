@@ -6,14 +6,17 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from urllib.parse import quote
 
 from PySide6.QtCore import (
     QLockFile,
     QObject,
+    QProcess,
     QSettings,
     QSize,
     QStandardPaths,
     Qt,
+    QThreadPool,
     QTime,
     QTimer,
     QUrl,
@@ -159,9 +162,19 @@ def details(parent, title, notes):
         return name.text().strip(), body.toPlainText().strip()
 
 
-def restoration_fields(ui, opts):
+def ai_available():
+    return all((eng.TOOLS / filename).is_file() for filename in (
+        "drunet-fp16.onnx", "realesr-general-x4v3-fp16.onnx"
+    ))
+
+
+def restoration_fields(ui, opts, vm=False):
     method = combo(eng.RESTORE)
-    method.setCurrentText(opts.get("restoration", eng.RESTORE[0]))
+    ready = vm or ai_available()
+    method.model().item(0).setEnabled(ready)
+    method.setCurrentText(opts.get("restoration", eng.RESTORE[1]))
+    if not ready and method.currentIndex() == 0:
+        method.setCurrentIndex(1)
     strength = combo(eng.STRENGTHS)
     strength.setCurrentText(opts.get("strength", "Balanced"))
     top = box(True, 12)
@@ -171,7 +184,14 @@ def restoration_fields(ui, opts):
     detail_boost = combo(eng.DETAIL_BOOST)
     detail_boost.setCurrentText(opts.get("detail_boost", "Balanced"))
     upscaler = combo(eng.UPSCALERS)
+    if not vm:
+        from restoration import UPSCALER_SPECS
+
+        for i, name in enumerate(eng.UPSCALERS):
+            upscaler.model().item(i).setEnabled(UPSCALER_SPECS[name][0].is_file())
     upscaler.setCurrentText(opts.get("upscaler", eng.UPSCALERS[0]))
+    if not upscaler.model().item(upscaler.currentIndex()).isEnabled():
+        upscaler.setCurrentIndex(0)
     hiss = combo(eng.HISS)
     hiss.setCurrentText(opts.get("hiss", "Gentle"))
     edge = combo(
@@ -189,7 +209,8 @@ def restoration_fields(ui, opts):
     ui.addLayout(pair)
     ui.addWidget(
         label(
-            "New restorations process the picture at source height, including 1080p. Real-ESRGAN is fastest. Nomos8kSC favors natural texture.",
+            "Fast uses CPU filters. AI uses the model selected above for extra detail."
+            if ready else "Fast uses CPU filters. To enable AI restoration, open Hardware and install the optional models.",
             "hint",
             True,
         )
@@ -202,8 +223,9 @@ def restoration_fields(ui, opts):
         active = method.currentIndex() != 2
         edge.setEnabled(active)
         strength.setEnabled(active)
-        detail_boost.setEnabled(active)
-        upscaler.setEnabled(active and detail_boost.currentText() != "Off")
+        ai = method.currentIndex() == 0
+        detail_boost.setEnabled(ai)
+        upscaler.setEnabled(ai and detail_boost.currentText() != "Off")
         levels.setEnabled(active)
 
     method.currentIndexChanged.connect(update)
@@ -228,6 +250,7 @@ class Events(QObject):
     update = Signal(str, object)
     input_update = Signal(str, object)
     drive = Signal(str)
+    encoder_result = Signal(str)
 
 
 class Window(QMainWindow):
@@ -290,12 +313,18 @@ class Window(QMainWindow):
             nav.addWidget(w)
             self.tabs.append(w)
         nav.addStretch()
-        self.processor = combo(["This PC"] + (["B70 VM"] if b70.HOST else []))
+        self.encoder = self.prefs.value("encoder", "Auto")
+        if self.encoder not in eng.ENCODERS:
+            self.encoder = "Auto"
+        self.hardware_btn = button("Hardware", self.hardware, "options", "plain")
+        nav.addWidget(self.hardware_btn)
+        self.processor = combo(["This PC"] + (["SSH worker"] if b70.HOST else []))
+        if not b70.HOST:
+            self.processor.hide()
         self.processor.setAccessibleName("Recording and restoration processor")
         self.processor.setFixedWidth(122)
         self.processor.setToolTip(
-            "B70 VM keeps the NVIDIA GPU free for gaming. Capture uses this PC’s CPU. "
-            "Video restoration and encoding run on the VM over SSH.\n"
+            "SSH worker uses CPU capture and runs video restoration on your remote computer.\n"
             "This PC uses local acceleration. Pause a restoration to switch."
         )
         self.use_vm = bool(b70.HOST) and self.prefs.value("processor", "local") == "b70"
@@ -420,7 +449,7 @@ class Window(QMainWindow):
         self.audio = combo([])
         self.video.currentTextChanged.connect(self.video_change)
         self.fmt = combo(eng.FORMATS)
-        self.fmt.setCurrentText(self.prefs.value("format", next(iter(eng.FORMATS))))
+        self.input_type = "Automatic"
         field(setup, "Video input", self.video)
         field(setup, "Audio input", self.audio)
         field(setup, "Capture format", self.fmt)
@@ -444,7 +473,7 @@ class Window(QMainWindow):
         self.quality = self.prefs.value("quality", "Balanced")
         self.fmt.currentTextChanged.connect(self.size_summary)
         self.cleanup_settings = {
-            "restoration": self.prefs.value("restoration", eng.RESTORE[0]),
+            "restoration": self.prefs.value("restoration", eng.RESTORE[0] if ai_available() else eng.RESTORE[1]),
             "strength": self.prefs.value("strength", "Balanced"),
             "detail_boost": self.prefs.value("detail_boost", "Balanced"),
             "upscaler": self.prefs.value("upscaler", eng.UPSCALERS[0]),
@@ -453,6 +482,8 @@ class Window(QMainWindow):
             "edge": int(self.prefs.value("edge", 0)),
             "correct_aspect": self.prefs.value("aspect", "no") == "yes",
         }
+        if not (self.use_vm or ai_available()) and self.cleanup_settings["restoration"] == eng.RESTORE[0]:
+            self.cleanup_settings["restoration"] = eng.RESTORE[1]
         tape.addLayout(row(button("Recording and cleanup", self.options, "options", "plain"), None))
         self.break_summary()
         right.addWidget(self.settings)
@@ -460,34 +491,52 @@ class Window(QMainWindow):
         layout.addLayout(right, 4)
 
     def video_change(self):
-        demo = self.video.currentText() == eng.DEMO
+        video = self.video.currentText()
+        demo = video == eng.DEMO
+        if video and not demo:
+            same = video == self.prefs.value("video", "")
+            fmt = self.prefs.value(self.device_key("format"), self.prefs.value("format") if same else eng.AUTO)
+            self.fmt.setCurrentText(fmt if fmt in eng.FORMATS else eng.AUTO)
+            self.input_type = self.prefs.value(self.device_key("type"), "Automatic")
+            if self.input_type not in eng.INPUT_TYPES:
+                self.input_type = "Automatic"
+            audio = self.prefs.value(self.device_key("audio"), self.prefs.value("audio", "") if same else "")
+            if self.audio.findText(audio) < 0:
+                audio = eng.matching_audio(video, self.audio_inputs)
+            self.audio.setCurrentIndex(self.audio.findText(audio))
         self.audio.setEnabled(not demo)
         self.fmt.setEnabled(not demo)
         if hasattr(self, "auto"):
             self.break_summary()
 
+    def device_key(self, key):
+        return f"devices/{quote(self.video.currentText(), safe='')}/{key}"
+
     def refresh_devices(self):
+        error = ""
         try:
             video, audio = eng.devices()
         except (OSError, subprocess.SubprocessError) as exc:
-            self.status.setText(f"Unable to list inputs. {exc}")
+            error = f"Unable to list inputs. {exc}"
             video, audio = [], []
-        for control, items, key in [
-            (self.video, video + [eng.DEMO], "video"),
-            (self.audio, audio, "audio"),
-        ]:
-            current = control.currentText() or self.prefs.value(key, "")
-            control.clear()
-            control.addItems(items)
-            if current in items:
-                control.setCurrentText(current)
+        self.audio_inputs = audio
+        self.audio.clear()
+        self.audio.addItems([*audio, eng.SILENT])
+        self.audio.setPlaceholderText("Select audio or record silence")
+        current = self.video.currentText() or self.prefs.value("video", "")
+        self.video.blockSignals(True)
+        self.video.clear()
+        self.video.addItems([*video, eng.DEMO])
+        if current in video:
+            self.video.setCurrentText(current)
+        self.video.blockSignals(False)
+        self.video_change()
         if video:
             self.size_summary()
         else:
             self.status.setText(
-                "No capture card detected. Connect it and refresh, or try the demo tape."
+                error or "No capture card detected. Try Demo tape or import a recording in Library."
             )
-        self.video_change()
 
     def break_summary(self):
         if not self.auto.isChecked():
@@ -513,11 +562,130 @@ class Window(QMainWindow):
     def change_processor(self, index):
         self.use_vm = index == 1
         self.prefs.setValue("processor", "b70" if self.use_vm else "local")
+        if (
+            not self.use_vm
+            and not ai_available()
+            and self.cleanup_settings["restoration"] == eng.RESTORE[0]
+        ):
+            self.cleanup_settings["restoration"] = eng.RESTORE[1]
         self.size_summary()
+
+    def hardware(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Hardware")
+        dlg.setFixedWidth(510)
+        ui = box(False, 12, 22)
+        dlg.setLayout(ui)
+        ui.addWidget(label("Capture device", "heading"))
+        if b70.CONFIG_ERROR:
+            ui.addWidget(label(b70.CONFIG_ERROR, "hint", True))
+        signal = combo(eng.INPUT_TYPES)
+        signal.setCurrentText(self.input_type)
+        signal.setEnabled(self.video.currentText() != eng.DEMO)
+        field(ui, "Video format from the device", signal)
+        ui.addWidget(
+            label(
+                "Start with Automatic. If the picture stalls over USB, try MJPEG. "
+                "For an analog adapter, try YUY2 or UYVY.",
+                "hint",
+                True,
+            )
+        )
+        ui.addWidget(divider())
+        encoder = combo(eng.ENCODERS.values())
+        encoder.setCurrentText(eng.ENCODERS[self.encoder])
+        field(ui, "Video encoder on this PC", encoder)
+        report = label(
+            "Automatic tests your GPU and falls back to the CPU. Choose CPU to skip GPU encoding.",
+            "hint",
+            True,
+        )
+        events = Events()
+        events.encoder_result.connect(report.setText)
+        size = eng.FORMATS[self.fmt.currentText()][0] or "1920x1080"
+
+        def check_encoders():
+            check.setEnabled(False)
+            report.setText("Testing short video samples…")
+
+            def probe():
+                results = []
+                for vendor in ("nvenc", "qsv", "amf", "cpu"):
+                    codec = eng.select_encoder(vendor, size, original=True)
+                    if (vendor != "cpu" and codec != "libx264") or (
+                        vendor == "cpu" and eng.encoder_works(codec, size)
+                    ):
+                        results.append(eng.ENCODERS[vendor])
+                events.encoder_result.emit(
+                    f"Working at {size}  ·  " + (", ".join(results) or "Check your FFmpeg installation.")
+                )
+
+            QThreadPool.globalInstance().start(probe)
+
+        check = button("Check encoders", check_encoders)
+        ui.addLayout(row(check, (report, 1)))
+        ui.addWidget(divider())
+        ui.addWidget(label("Optional AI restoration", "heading"))
+        ai_status = label(
+            "Models installed. Select AI restoration in Recording and cleanup."
+            if ai_available()
+            else "Fast restoration works on the CPU. AI needs 7-Zip for setup and a DirectML GPU. "
+            "Install AI downloads the denoiser and Real-ESRGAN.",
+            "hint",
+            True,
+        )
+        ui.addWidget(ai_status)
+
+        def setup_ai():
+            self.install_ai()
+            if ai_available():
+                install.hide()
+                ai_status.setText("Models installed. Select AI restoration in Recording and cleanup.")
+
+        install = button("Install AI", setup_ai)
+        install.setVisible(not ai_available())
+        ui.addLayout(
+            row(install, None, button("Cancel", dlg.reject), button("Save", dlg.accept, "check", "main"))
+        )
+        if dlg.exec():
+            self.encoder = list(eng.ENCODERS)[encoder.currentIndex()]
+            self.prefs.setValue("encoder", self.encoder)
+            if signal.isEnabled():
+                self.input_type = signal.currentText()
+                self.prefs.setValue(self.device_key("type"), self.input_type)
+            self.size_summary()
+        dlg.deleteLater()
+
+    def install_ai(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Install AI restoration")
+        dlg.setFixedWidth(440)
+        ui = box(False, 14, 24)
+        dlg.setLayout(ui)
+        status = label("Installing Python packages and downloading models…", "caption", True)
+        ui.addWidget(status)
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        ui.addWidget(bar)
+        ui.addWidget(button("Cancel", dlg.reject))
+        process = QProcess(dlg)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+        process.finished.connect(dlg.accept)
+        process.errorOccurred.connect(dlg.accept)
+        process.start(str(BASE / ".venv/Scripts/python.exe"), [str(BASE / "setup_local.py"), "ai"])
+        if not dlg.exec():
+            process.kill()
+            process.waitForFinished()
+        elif process.exitCode() or not ai_available():
+            log = bytes(process.readAll()).decode(errors="replace")
+            QMessageBox.warning(self, "AI setup failed", log[-550:] or process.errorString())
+        else:
+            QMessageBox.information(self, "AI installed", "Select AI restoration under Recording and cleanup.")
+        dlg.deleteLater()
 
     def size_summary(self):
         rate = eng.mbps(self.fmt.currentText(), self.quality)
-        backend = "CPU capture  ·  B70 VM cleanup" if self.use_vm else "This PC"
+        backend = "CPU capture  ·  SSH cleanup" if self.use_vm else eng.ENCODERS[self.encoder]
         self.status.setText(
             f"{backend}   ·   {self.quality}   ·   About {rate * 0.45 + 0.35:.1f} GB/hour   ·   "
             f"{self.cleanup_settings['restoration']}   ·   Tape hiss reduction {self.cleanup_settings['hiss'].lower()}"
@@ -548,7 +716,7 @@ class Window(QMainWindow):
         end.setCurrentIndex(times.index(self.timeout))
         field(ui, "Stop after continuous blue screen", end)
         ui.addWidget(divider())
-        settings = restoration_fields(ui, self.cleanup_settings)
+        settings = restoration_fields(ui, self.cleanup_settings, self.use_vm)
         ui.addLayout(
             row(None, button("Cancel", dlg.reject), button("Save options", dlg.accept, "check", "main"))
         )
@@ -596,9 +764,13 @@ class Window(QMainWindow):
             self.timeout,
             quality=self.quality,
             use_vm=self.use_vm,
+            input_type=self.input_type,
+            encoder=self.encoder,
             **self.cleanup_settings,
         )
         if cfg.video != eng.DEMO:
+            self.prefs.setValue(self.device_key("format"), cfg.mode)
+            self.prefs.setValue(self.device_key("audio"), cfg.audio)
             for key, val in [("video", cfg.video), ("audio", cfg.audio), ("format", cfg.mode)]:
                 self.prefs.setValue(key, val)
         else:
@@ -622,6 +794,7 @@ class Window(QMainWindow):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.currentRowChanged.connect(self.select)
         ui.addWidget(self.list)
+        ui.addWidget(button("Import recording", self.import_recording, "plus"))
         ui.addWidget(button("Open library folder", self.open_root, "folder"))
         layout.addWidget(catalog, 4)
         detail, ui = panel(22, 13)
@@ -682,6 +855,16 @@ class Window(QMainWindow):
         self.to_disc = button("Create disc", lambda: self.switch(2), "disc", "main")
         ui.addLayout(row(self.play, self.reclean, None, self.to_disc))
         layout.addWidget(detail, 7)
+
+    def import_recording(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Import a recording into the library", "",
+            "Recordings (*.mkv *.mp4 *.avi *.mov *.mpg *.mpeg *.ts *.m2ts *.m4v *.vob *.webm);;All files (*)"
+        )
+        if filename:
+            self.start_job("import", lambda stop, emit: eng.import_recording(
+                Path(filename), self.root, self.cleanup_settings, stop, emit
+            ))
 
     def open_root(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -820,6 +1003,7 @@ class Window(QMainWindow):
         for w in (self.directory, self.edit, self.delete):
             w.setEnabled(bool(p))
         ready = bool(d.get("cleaned"))
+        self.reclean.setText("Regenerate all" if ready else "Restore tape")
         has_ranges = bool(original and ready and d.get("cleaned_ranges"))
         if p in self.queue:
             self.delete.setEnabled(False)
@@ -835,7 +1019,7 @@ class Window(QMainWindow):
         self.regen_clip.setEnabled(has_ranges)
         if not p:
             self.title.setText("No tapes yet")
-            self.info.setText("Record a tape or run the demo to see your first clips here.")
+            self.info.setText("Record a tape, import an existing recording or try the demo.")
             self.summary.clear()
             self._update_disc_button(None, 0)
             return
@@ -1003,7 +1187,7 @@ class Window(QMainWindow):
         dlg.setWindowTitle("Regenerate clips from original")
         ui = box(False, 15, 24)
         dlg.setLayout(ui)
-        settings = restoration_fields(ui, {**self.cleanup_settings, **d})
+        settings = restoration_fields(ui, {**self.cleanup_settings, **d}, self.use_vm)
         ui.addWidget(
             label(
                 "Gentle reduces steady hiss while protecting quiet sounds. Original.mkv is never modified; old cleaned versions stay in the folder until deleted.",
@@ -1097,6 +1281,7 @@ class Window(QMainWindow):
                 full=full,
                 settings=opts,
                 use_vm=self.use_vm,
+                encoder=self.encoder,
                 sample=sample,
                 clip_index=target_sel if sample is None and kind == "clip" else None,
                 clip_indices=target_sel if sample is None and kind == "selected" else None,
@@ -1121,7 +1306,7 @@ class Window(QMainWindow):
         self.start_job(
             "cleanup",
             lambda stop, emit: processing.restore(
-                p, stop, emit, pause=self.pause_event, resume=True, use_vm=self.use_vm
+                p, stop, emit, pause=self.pause_event, resume=True, use_vm=self.use_vm, encoder=self.encoder
             ),
         )
 
@@ -1564,7 +1749,7 @@ class Window(QMainWindow):
                 name = eng.load(path).get("title") or path.name
             except (OSError, ValueError):
                 name = path.name
-            state = "Restoring" if path == active else ("B70 VM" if vm else "This PC")
+            state = "Restoring" if path == active else ("SSH worker" if vm else "This PC")
             item = QListWidgetItem(f"{idx + 1:02}    {name}    ·    {state}")
             if path != active:
                 item.setData(Qt.UserRole, path)
@@ -1631,7 +1816,7 @@ class Window(QMainWindow):
             self.start_job(
                 "cleanup",
                 lambda stop, emit, path=path, vm=vm, resume=resume: processing.restore(
-                    path, stop, emit, pause=self.pause_event, use_vm=vm, resume=resume
+                    path, stop, emit, pause=self.pause_event, use_vm=vm, resume=resume, encoder=self.encoder
                 ),
                 vm=vm,
             )
@@ -1662,7 +1847,11 @@ class Window(QMainWindow):
         )
 
     def start_capture(self, record):
-        if self.input_mode or self.mode == "disc" or self.is_sample:
+        if self.input_mode or self.mode in ("disc", "import") or self.is_sample:
+            return
+        if self.video.currentText() != eng.DEMO and not self.audio.currentText():
+            self.audio.setFocus()
+            self.status.setText("Select an audio input or choose No audio to record silence.")
             return
         cfg, root = self.config(), self.root
         self.input_mode = "capture" if record else "preview"
@@ -1695,6 +1884,8 @@ class Window(QMainWindow):
             self.status.setText(f"Restoring {name}   ·   Capture is available.")
         elif mode == "disc":
             self.status.setText("Creating disc images…")
+        elif mode == "import":
+            self.status.setText("Copying recording into the library…")
         self.stopping = False
         self.pausing = False
         self.discard_on_cancel = False
@@ -1704,7 +1895,7 @@ class Window(QMainWindow):
         self.job_detail = "Starting…"
         self.job_busy = True
         self.progress_title.setText(
-            "Preparing restoration…" if mode == "cleanup" else "Preparing disc image…"
+            {"cleanup": "Preparing restoration…", "disc": "Preparing disc image…", "import": "Checking recording…"}[mode]
         )
         self.progress_percent.setText("")
         self.progress_bar.setRange(0, 0)
@@ -1738,12 +1929,13 @@ class Window(QMainWindow):
     def controls(self):
         record, preview = self.input_mode == "capture", self.input_mode == "preview"
         processing_now = bool(self.mode)
-        exclusive = self.mode == "disc" or self.is_sample
+        exclusive = self.mode in ("disc", "import") or self.is_sample
         busy = self.stopping or self.pausing
         idle = not (self.input_mode or processing_now or self.external)
         for i, tab in enumerate(self.tabs):
             tab.setEnabled(idle or (i == 0 and not exclusive))
         self.processor.setEnabled(idle)
+        self.hardware_btn.setEnabled(idle)
         self.storage.setEnabled(idle and not self.queue.jobs)
         self.stack.setEnabled(not exclusive)
         for i in (1, 2):
@@ -1767,7 +1959,7 @@ class Window(QMainWindow):
         self.refresh_queue()
 
     def refresh_progress_detail(self):
-        if self.mode not in ("cleanup", "disc"):
+        if self.mode not in ("cleanup", "disc", "import"):
             return
         elapsed = eng.timestamp(max(0.0, time.monotonic() - self.job_started))
         parts = [f"Elapsed {elapsed}"]
@@ -1909,6 +2101,9 @@ class Window(QMainWindow):
             self.controls()
 
     def event_received(self, kind, value):
+        if kind == "imported":
+            self.latest = value
+            return
         if kind == "progress":
             if not self.pausing and not self.stopping:
                 self.show_progress(value)
@@ -1951,6 +2146,9 @@ class Window(QMainWindow):
             message = (
                 "Restoration cancelled and temporary progress discarded." if was_discard else value
             )
+        elif mode == "import":
+            self.refresh_library()
+            message = "Recording imported. Choose Restore tape to preview or clean it."
         elif mode == "cleanup":
             message = (
                 "Preview ready. Your saved clips are unchanged."

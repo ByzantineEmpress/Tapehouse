@@ -6,6 +6,7 @@ import json
 import math
 import struct
 import subprocess as sp
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -20,7 +21,7 @@ REMOTE = b70.REMOTE + "/titles"
 
 def worker_command():
     return (
-        f"cd {REMOTE}; and exec env HF_HUB_OFFLINE=1 "
+        f"cd {REMOTE} && exec env HF_HUB_OFFLINE=1 "
         f"TAPEHOUSE_VISION_PORT={b70.vision_port()} nice -n 10 env/bin/python -u title_worker.py"
     )
 
@@ -30,13 +31,13 @@ def install():
     # The speech model is downloaded once, before any media is processed.
     model = "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120"
     cmd = (
-        f"umask 077; mkdir -p {REMOTE}/speech; and cd {REMOTE}; or exit 1; "
-        "test -x env/bin/python; or uv venv --python 3.12 env; or exit 1; "
-        "uv pip install --python env/bin/python faster-whisper==1.2.1; or exit 1; "
-        "for item in config.json tokenizer.json vocabulary.txt model.bin; "
-        "test -s speech/$item; and continue; "
+        f"sh -c 'set -e; umask 077; mkdir -p {REMOTE}/speech; cd {REMOTE}; "
+        "test -x env/bin/python || uv venv --python 3.12 env; "
+        "uv pip install --python env/bin/python faster-whisper==1.2.1; "
+        "for item in config.json tokenizer.json vocabulary.txt model.bin; do "
+        "test -s speech/$item && continue; "
         f'curl -fsSL --retry 2 "{model}/$item" -o speech/$item.part; '
-        "and mv speech/$item.part speech/$item; or exit 1; end"
+        "mv speech/$item.part speech/$item; done'"
     )
     sp.run(["ssh", "-T", *b70.SSH, host, cmd], check=True, creationflags=engine.HIDDEN)
     sp.run(
@@ -83,7 +84,7 @@ def packet(process, data):
     process.stdin.flush()
     raw = process.stdout.readline(16384)
     if not raw:
-        raise ValueError("Cannot reach the B70 title worker. Check the VM connection and installation.")
+        raise ValueError("Cannot reach the title worker. Check your analysis settings.")
     message = json.loads(raw)
     if "error" in message:
         raise ValueError(message["error"])
@@ -107,18 +108,37 @@ def samples(track, stop):
     return pictures
 
 
-def analyze(track, context, stop, progress):
+def analyze(track, context, stop, progress, *, local_port=None, model=""):
     if stop.is_set():
         raise InterruptedError
-    progress("Connecting to the B70…")
+    progress("Starting local analysis…" if local_port else "Connecting to the SSH worker…")
     try:
-        with child(["ssh", "-T", *b70.SSH, b70.require_host(), worker_command()], stop, remote=True) as remote:
+        if local_port:
+            command = [
+                sys.executable,
+                "-u",
+                str(Path(__file__).with_name("title_worker.py")),
+                "pictures",
+                str(local_port),
+            ]
+            with child(command, stop, remote=True) as helper:
+                if not json.loads(helper.stdout.readline(16384)).get("ready"):
+                    raise ValueError("Unable to start the local title helper.")
+                progress("Sampling pictures across the scene…")
+                header = {"context": context[:800], "pictures": samples(track, stop), "model": model}
+                progress("Reviewing pictures on this PC…")
+                return packet(helper, json.dumps(header).encode())["result"]
+        with child(
+            ["ssh", "-T", *b70.SSH, b70.require_host(), worker_command()], stop, remote=True
+        ) as remote:
             status = remote.stdout.readline(16384)
             if not status:
-                raise ValueError("B70 worker unavailable. Check the VM and title worker installation.")
+                raise ValueError(
+                    "SSH worker unavailable. Check the connection and title worker installation."
+                )
             hello = json.loads(status)
             if not hello.get("ready"):
-                raise ValueError(hello.get("error", "Could not start B70 title analysis."))
+                raise ValueError(hello.get("error", "Could not start title analysis."))
             progress("Sampling pictures across the scene…")
             header = {"context": context[:800], "pictures": samples(track, stop)}
             packet(remote, json.dumps(header).encode())
@@ -158,7 +178,9 @@ def analyze(track, context, stop, progress):
             raise InterruptedError from exc
         if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError):
             raise
-        raise ValueError("Scene analysis was interrupted. Check the B70 connection and retry.") from exc
+        raise ValueError(
+            "Scene analysis was interrupted. Check the server connection and retry."
+        ) from exc
 
 
 if __name__ == "__main__":

@@ -188,6 +188,7 @@ class RestorationTests(unittest.TestCase):
                 )
             with (
                 patch.object(app, "QSettings", return_value=prefs),
+                patch.object(b70, "HOST", "test-worker"),
                 patch.object(engine, "devices", return_value=([], [])),
                 patch.object(app.Window, "refresh_writer"),
                 patch.object(processing, "restore") as restore,
@@ -244,7 +245,7 @@ class RestorationTests(unittest.TestCase):
                 )
             log = []
 
-            def restore(path, stop, emit, pause, use_vm, resume):
+            def restore(path, stop, emit, pause, use_vm, resume, encoder):
                 log.append((path, resume))
                 if len(log) == 1:
                     if not pause.wait(5) or stop.is_set():

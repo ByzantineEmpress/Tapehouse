@@ -1,0 +1,150 @@
+import json
+import subprocess as sp
+import tempfile
+import threading
+import unittest
+from fractions import Fraction
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from PIL import Image
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QApplication
+
+import app
+import b70
+import capture_worker
+import engine
+import title_ai
+
+
+class HardwareTests(unittest.TestCase):
+    def test_card_switch_and_driver_defaults(self):
+        qt = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = QSettings(str(Path(tmp) / "test.ini"), QSettings.IniFormat)
+            prefs.setValue("folder", tmp)
+            prefs.setValue("processor", "b70")
+            devices = (["AV Bridge", "USB 2828"], ["Microphone", "USB 2828 Audio", "AV Bridge Line In"])
+            with (
+                patch.object(app, "QSettings", return_value=prefs),
+                patch.object(engine, "devices", return_value=devices),
+                patch.object(b70, "HOST", ""),
+                patch.object(app, "ai_available", return_value=False),
+            ):
+                w = app.Window()
+                self.assertFalse(w.use_vm)
+                self.assertEqual(w.audio.currentText(), "AV Bridge Line In")
+                w.fmt.setCurrentText("576p  ·  25 fps")
+                w.config()
+                w.video.setCurrentIndex(1)
+                cfg = w.config()
+                self.assertEqual(cfg.audio, "USB 2828 Audio")
+                self.assertEqual(cfg.restoration, "Fast restoration")
+                args = engine.capture_cmd(cfg)
+                for option in (
+                    "-pixel_format",
+                    "-framerate",
+                    "-video_size",
+                    "-sample_rate",
+                    "-channels",
+                ):
+                    self.assertNotIn(option, args)
+                w.video.setCurrentIndex(0)
+                self.assertEqual(w.fmt.currentText(), "576p  ·  25 fps")
+                w.close()
+                qt.processEvents()
+
+    def test_mjpeg_silent_and_negotiated_timing(self):
+        self.assertEqual(engine.matching_audio("Capture", ["Built-in microphone"]), "")
+        cfg = engine.Settings(video="Camera", input_type="MJPEG", audio=engine.SILENT)
+        cmd = engine.capture_cmd(cfg)
+        self.assertIn("mjpeg", cmd)
+        self.assertIn("video=Camera", cmd)
+        self.assertIn("1:a", cmd)
+        timing = capture_worker.FrameTiming(None)
+        for index in range(70):
+            if index != 51:
+                timing.observe(index * 40, "1/1000")
+        self.assertEqual(timing.gaps, 1)
+
+    def test_encoder_fallback_and_worker_selection(self):
+        for codec in ("h264_qsv", "h264_amf", "h264_nvenc", "libx264"):
+            with patch.object(
+                engine, "encoder_works", side_effect=lambda c, size, target=codec: c == target
+            ):
+                self.assertEqual(engine.select_encoder("Auto", "720x480", True), codec)
+        with patch.object(engine, "encoder_works", side_effect=AssertionError):
+            self.assertEqual(engine.select_encoder("cpu", "720x576"), "libx264")
+        self.assertEqual(b70.choose_device(["CPU", "GPU.1"], "auto"), "GPU.1")
+        self.assertEqual(b70.choose_device(["CPU"], "auto"), "CPU")
+        with self.assertRaises(RuntimeError):
+            b70.choose_device(["CPU"], "GPU")
+
+    def test_import_and_cpu_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sound in (False, True):
+                source = root / f"source {sound}.mp4"
+                audio = ["-f", "lavfi", "-i", "sine=r=44100:d=1"] if sound else []
+                sp.run(
+                    engine.FF
+                    + [
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=s=320x240:r=25:d=1",
+                        *audio,
+                        "-c:v",
+                        "libx264",
+                        str(source),
+                    ],
+                    check=True,
+                    creationflags=engine.HIDDEN,
+                )
+                before = source.read_bytes()
+                stop = threading.Event()
+                emit = Mock()
+                engine.import_recording(source, root, {"restoration": "Fast restoration"}, stop, emit)
+                folder = emit.call_args.args[1]
+                self.assertEqual(source.read_bytes(), before)
+                self.assertEqual(engine.load(folder)["mode"], "320×240  ·  25 fps")
+                self.assertEqual(bool(engine.load(folder)["warnings"]), not sound)
+                with (
+                    patch("restoration.DetailBooster", side_effect=AssertionError),
+                    patch("restoration.NeuralDenoiser", side_effect=AssertionError),
+                ):
+                    output = engine.clean(folder, stop, emit, encoder="cpu")
+                self.assertAlmostEqual(engine.probe(output / "Clip-001.mp4"), 1, delta=0.1)
+
+    def test_local_titles_with_loopback_server(self):
+        received = []
+
+        class Vision(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(
+                    (self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                )
+                content = json.dumps({"title": "Lake Day", "reason": "Water."})
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+
+        track = Mock(count=20, rate=Fraction(25))
+        track.read.return_value = Image.new("RGB", (64, 36), "blue")
+        with HTTPServer(("127.0.0.1", 0), Vision) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                result = title_ai.analyze(
+                    track, "", threading.Event(), Mock(), local_port=server.server_port, model="vision"
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(result["title"], "Lake Day")
+        self.assertEqual(received[0][0], "/v1/chat/completions")
+        self.assertEqual(received[0][1]["model"], "vision")

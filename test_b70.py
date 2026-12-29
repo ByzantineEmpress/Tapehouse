@@ -61,12 +61,12 @@ class VMTests(unittest.TestCase):
             self.assertEqual(dest.tell(), 8 * 480 * 288 * 3 // 2)
             return dest.getvalue()
 
-        with ThreadPoolExecutor(2) as pool:
+        with ThreadPoolExecutor(2) as pool, patch.object(Path, "exists", return_value=True):
             self.assertEqual(render(None), render(pool))
 
     def test_vm_capture_skips_nvidia(self):
         cfg = engine.Settings(video="Card", audio="HDMI", use_vm=True)
-        with patch.object(engine, "gpu_available", side_effect=AssertionError):
+        with patch.object(engine, "encoder_works", side_effect=AssertionError):
             cmd = engine.capture_cmd(cfg, Path("Original.mkv"))
         self.assertIn("libx264", cmd)
         self.assertIn("flac", cmd)
@@ -105,7 +105,7 @@ class VMTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as d,
             patch.object(
-                engine, "gpu_available", side_effect=AssertionError("Unexpected local GPU access")
+                engine, "encoder_works", side_effect=AssertionError("Unexpected local GPU access")
             ),
         ):
             tape = Path(d)

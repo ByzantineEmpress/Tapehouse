@@ -1,4 +1,4 @@
-"""Tapehouse B70 worker. SSH carries control messages, YUV frames and verified H.264 segments."""
+"""Tapehouse SSH worker for OpenVINO and CPU restoration."""
 
 import contextlib
 import hashlib
@@ -28,21 +28,31 @@ def local_config():
     return settings
 
 
-CONFIG = local_config()
-HOST = CONFIG.get("b70_host", "")
+try:
+    CONFIG = local_config()
+except (OSError, ValueError, TypeError) as exc:
+    CONFIG = {}
+    CONFIG_ERROR = f"Cannot read {CONFIG_FILE.name}. {exc}"
+else:
+    CONFIG_ERROR = ""
+HOST = CONFIG.get("ssh_host", CONFIG.get("b70_host", ""))
 VISION_PORT = CONFIG.get("vision_port", 8080)
 
 
 def require_host():
+    if CONFIG_ERROR:
+        raise ValueError(CONFIG_ERROR)
     if not HOST:
         raise RuntimeError(
-            "B70 VM is not configured. Copy tapehouse.local.example.json to "
-            "tapehouse.local.json and set b70_host."
+            "SSH worker is not configured. Copy tapehouse.local.example.json to "
+            "tapehouse.local.json and set ssh_host."
         )
     if not isinstance(HOST, str) or not re.fullmatch(
         r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*", HOST
     ):
-        raise ValueError("b70_host must be an SSH host or user@host without spaces or options.")
+        raise ValueError(
+            "ssh_host (formerly b70_host) must be an SSH host or user@host without spaces or options."
+        )
     return HOST
 
 
@@ -87,16 +97,17 @@ def install():
             *SSH,
             host,
             (
-                f"umask 077; mkdir -p {REMOTE}/tools; and cd {REMOTE}; "
-                "and uv venv --allow-existing --python 3.12 venv; "
-                "and uv pip install --python venv/bin/python --no-cache "
+                f"umask 077 && mkdir -p {REMOTE}/tools && cd {REMOTE} && "
+                "uv venv --allow-existing --python 3.12 venv && "
+                "uv pip install --python venv/bin/python --no-cache "
                 "openvino==2026.5.1 numpy==2.5.5 scipy==1.18.1 opencv-python-headless==5.1.0.95"
             ),
         ],
         check=True,
     )
     for subdir, files in [("tools/", list((ROOT / "tools").glob("*-fp16.onnx"))), ("", FILES)]:
-        sp.run(["scp", *SSH, *files, f"{host}:{REMOTE}/{subdir}"], cwd=ROOT, check=True)
+        if files:
+            sp.run(["scp", *SSH, *files, f"{host}:{REMOTE}/{subdir}"], cwd=ROOT, check=True)
 
 
 def send(stream, obj):
@@ -107,7 +118,7 @@ def send(stream, obj):
 def receive(stream):
     line = stream.readline(4 * 1024 * 1024)
     if not line.endswith(b"\n"):
-        raise EOFError("B70 connection closed before the job finished.")
+        raise EOFError("SSH connection closed before the job finished.")
     return json.loads(line)
 
 
@@ -124,7 +135,7 @@ def accept_segment(stream, msg, work_dir, state, save_state, params):
         and len(shifts) == 2
         and all(isinstance(x, int) for x in shifts)
     ):
-        raise RuntimeError("Unexpected B70 checkpoint. Previous progress is safe.")
+        raise RuntimeError("Unexpected remote checkpoint. Previous progress is safe.")
     name = f"seg-{len(state['segments']):04}.mp4"
     tmp = work_dir / (name + ".tmp")
     try:
@@ -132,11 +143,11 @@ def accept_segment(stream, msg, work_dir, state, save_state, params):
             while size:
                 chunk = stream.read(min(size, 256 * 1024))
                 if not chunk:
-                    raise EOFError("B70 disconnected during a segment.")
+                    raise EOFError("SSH worker disconnected during a segment.")
                 dest.write(chunk)
                 size -= len(chunk)
         if probe_video_packets(tmp) != count:
-            raise RuntimeError("B70 segment failed verification. Resume to retry.")
+            raise RuntimeError("Remote segment failed verification. Resume to retry.")
         tmp.replace(work_dir / name)
     finally:
         tmp.unlink(missing_ok=True)
@@ -149,8 +160,8 @@ def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, pa
     from restoration import check
 
     check(stop)
-    emit({"title": "Connecting to B70 VM…", "detail": "Waiting for the Intel GPU", "busy": True})
-    cmd = ["ssh", "-T", *SSH, require_host(), f"cd {REMOTE}; and exec venv/bin/python -u b70.py worker"]
+    emit({"title": "Connecting to SSH worker…", "detail": "Starting restoration", "busy": True})
+    cmd = ["ssh", "-T", *SSH, require_host(), f"cd {REMOTE} && exec venv/bin/python -u b70.py worker"]
     size = params["rw"] * params["rh"] * 3 // 2
     with (
         tempfile.TemporaryFile() as log,
@@ -172,6 +183,7 @@ def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, pa
                 proc.stdin,
                 {
                     "version": version(),
+                    "device": CONFIG.get("openvino_device", "auto"),
                     "params": params,
                     "state": {
                         k: state[k]
@@ -193,25 +205,25 @@ def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, pa
                         proc.stdin.flush()
                     elif kind == "progress":
                         event = msg["event"]
-                        emit({**event, "title": "B70 VM  ·  " + event["title"]})
+                        emit({**event, "title": "SSH worker  ·  " + event["title"]})
                     elif kind == "segment":
                         accept_segment(proc.stdout, msg, work_dir, state, save_state, params)
                     elif kind == "paused":
                         raise engine.PausedError("Restoration paused. Progress saved safely.")
                     elif kind == "done":
                         if proc.wait(timeout=15):
-                            raise EOFError("B70 worker did not exit cleanly.")
+                            raise EOFError("SSH worker did not exit cleanly.")
                         return
                     elif kind == "error":
-                        raise RuntimeError("B70 VM · " + msg["message"])
+                        raise RuntimeError("SSH worker · " + msg["message"])
                     else:
-                        raise RuntimeError("Unexpected B70 VM response.")
+                        raise RuntimeError("Unexpected SSH worker response.")
         except (EOFError, BrokenPipeError, ConnectionError) as exc:
             check(stop)
             log.seek(0)
             reason = log.read().decode(errors="replace")[-600:].strip()
             raise RuntimeError(
-                f"B70 VM unavailable. {reason or exc}\nCheck the VM and resume or select This PC."
+                f"SSH worker unavailable. {reason or exc}\nCheck the worker and resume or select This PC."
             ) from exc
         finally:
             finished.set()
@@ -221,28 +233,39 @@ def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, pa
                 proc.wait()
 
 
+def choose_device(available, requested):
+    if requested == "auto":
+        requested = next((d for d in available if d.split(".")[0] == "GPU"), "CPU")
+    if requested not in available:
+        raise RuntimeError(f"OpenVINO device unavailable. Choose one of {', '.join(available)}.")
+    return requested
+
+
 class IntelNetwork:
-    def __init__(self, core, path, shape):
+    def __init__(self, core, path, shape, device):
         model = core.read_model(str(path))
         model.reshape(list(shape))
-        self.net = core.compile_model(model, "GPU")
+        self.net = core.compile_model(model, device)
 
     def run(self, _outputs, inputs):
         return [self.net(inputs["input"])[0]]
 
 
 def worker():
-    import openvino as ov
-
     from restoration import render_video
 
     source, out = sys.stdin.buffer, sys.stdout.buffer
     request = receive(source)
     if request["version"] != version():
         raise RuntimeError("Worker version differs. Run .venv\\Scripts\\python.exe b70.py install.")
-    core = ov.Core()
-    if "GPU" not in core.available_devices or "B70" not in core.get_property("GPU", "FULL_DEVICE_NAME"):
-        raise RuntimeError("OpenVINO cannot access the Intel Arc Pro B70.")
+
+    def compile_net(path, shape):
+        import openvino as ov
+
+        core = ov.Core()
+        device = choose_device(core.available_devices, request.get("device", "auto"))
+        return IntelNetwork(core, path, shape, device)
+
     pause = threading.Event()
     state = request["state"]
     state.setdefault("chroma_shifts", [0, 0])
@@ -296,7 +319,7 @@ def worker():
             pause,
             emit,
             {},
-            compile_net=lambda path, shape: IntelNetwork(core, path, shape),
+            compile_net=compile_net,
             **request["params"],
         )
 
@@ -314,4 +337,4 @@ if __name__ == "__main__":
         else:
             send(sys.stdout.buffer, {"type": "done"})
     else:
-        raise SystemExit("Use b70.py install to deploy the B70 worker.")
+        raise SystemExit("Use b70.py install to deploy the SSH worker.")

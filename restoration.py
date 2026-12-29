@@ -829,7 +829,7 @@ def render(source, target, start, end, options, stop, emit, model_cache):
             ),
         )
         check(stop)
-        detail_name = options.get("detail_boost", "Off") if enabled else "Off"
+        detail_name = options.get("detail_boost", "Off") if ai else "Off"
         detail_mix = engine.DETAIL_BOOST.get(detail_name, 0.0)
         upscaler = options.get("upscaler", engine.UPSCALERS[0])
         auto_levels = bool(options.get("auto_levels", False)) and enabled
@@ -888,7 +888,7 @@ def render(source, target, start, end, options, stop, emit, model_cache):
             "1:a",
             "-vf",
             out_vf,
-            *engine.encoder_args(rate, engine.gpu_available(False), False),
+            *engine.encoder_args(rate, engine.select_encoder(options.get("encoder", "Auto"), f"{out_width}x{h}")),
             "-c:a",
             "copy",
             "-movflags",
@@ -1170,7 +1170,8 @@ def render_resumable(
 
             remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, params)
         else:
-            render_video(open_frames, work_dir, state, save_state, stop, pause, emit, model_cache, **params)
+            render_video(open_frames, work_dir, state, save_state, stop, pause, emit, model_cache,
+                         encoder=options.get("encoder", "Auto"), **params)
         done_frames = state["completed_frames"]
 
     check(stop)
@@ -1282,7 +1283,7 @@ class FramePipeline:
 def render_video(
     open_frames, work_dir, state, save_state, stop, pause, emit, model_cache, *,
     rw, rh, out_width, h, fps, total, chunk_frames, method, strength, detail_boost,
-    upscaler, levels, compile_net=None,
+    upscaler, levels, compile_net=None, encoder="Auto",
 ):
     """Shared segment pipeline. Only the worker supplies an OpenVINO compiler."""
     done_frames = state["completed_frames"]
@@ -1292,7 +1293,7 @@ def render_video(
     ai = method == engine.RESTORE[0]
     audio_weight = 0.05 if enabled else 0.35
     video_weight = 1.0 - audio_weight
-    detail_name = detail_boost if enabled else "Off"
+    detail_name = detail_boost if ai else "Off"
     detail_mix = engine.DETAIL_BOOST.get(detail_name, 0.0)
     cache_key = (rw, rh, out_width, h, ai, strength, detail_name, upscaler)
     if done_frames < total:
@@ -1379,7 +1380,7 @@ def render_video(
                     "-an",
                     "-vf",
                     out_vf,
-                    *engine.encoder_args(rate, compile_net is None and engine.gpu_available(False), False),
+                    *engine.encoder_args(rate, "libx264" if compile_net else engine.select_encoder(encoder, f"{out_width}x{h}")),
                     "-video_track_timescale",
                     str(fps_frac.numerator),
                     "-f",

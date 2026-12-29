@@ -1,4 +1,5 @@
 {
-  "b70_host": "user@your-vm-host",
+  "ssh_host": "user@your-linux-host",
+  "openvino_device": "auto",
   "vision_port": 8080
 }

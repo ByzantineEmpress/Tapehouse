@@ -1,43 +1,46 @@
 # Tapehouse
 
-A local Windows VHS recorder for a VCR, HDMI converter and USB capture card. The app keeps one continuous original, creates cleaned clips, and builds separate archive and Blu-ray Video images.
+Capture VHS on a Windows PC, restore an existing recording, or build an archive or Blu-ray Video disc. Tapehouse keeps a continuous original and creates cleaned clips separately. The basic setup works on a CPU without AI models, an AI server, a VM or a disc drive.
 
 ## Get started
 
-1. Install Python 3.14, [FFmpeg and ffprobe](https://ffmpeg.org/download.html) with DirectShow support, and [7-Zip](https://www.7-zip.org/) in its default location. Put Python and FFmpeg on `PATH`.
-2. Clone this repository or download and extract its ZIP. Double-click **Tapehouse.cmd**. The first launch creates a private `.venv`, downloads the required local AI models, and creates **Tapehouse.lnk** for later launches. Model preparation can take a while and needs disk space.
-3. Select **Demo tape** to try the app without capture hardware. For real tapes, connect a VCR through an HDMI converter and a DirectShow USB capture device. Choose your own video and audio inputs in the app.
+1. [Download Tapehouse for Windows](https://github.com/ByzantineEmpress/Tapehouse/archive/refs/heads/main.zip). Choose **Extract All** and open the extracted folder.
+2. Double-click **Tapehouse.cmd**. On a 64-bit Windows PC with WinGet, the launcher offers to install missing FFmpeg or Python packages. After each installation, open **Tapehouse.cmd** again. The first setup needs internet access and creates a shortcut in the folder.
+3. Choose a starting point below. Your library starts in **Videos\Tapehouse**. Click the free-space indicator to change the folder.
 
-**This PC** is the default processor. The optional B70 path requires your own VM; scene title suggestions also need a local vision server on that VM. See [Optional B70 VM](#optional-b70-vm). Tapehouse does not connect to someone else's VM or upload footage to a cloud service.
+| What you have | Where to start |
+| --- | --- |
+| No capture hardware | Select **Demo tape** and press **Start recording**. The demo simulates two scenes and stops automatically. |
+| A recording from another app, capture box or computer | Open **Library → Import recording**. Select a video, then choose **Restore tape** to preview or clean it. |
+| A composite or S-Video USB adapter | Select its video and audio inputs and try **Automatic**. For common SD sources, try 480 at 29.97 fps or 576 at 25 fps. |
+| An HDMI capture card | Match the converter output, starting with **Automatic**. Use **Start preview** and check the picture and audio meter. |
+| A PC with integrated graphics or no suitable GPU | Keep **Fast restoration**. For software encoding, choose **Hardware → CPU**. |
 
 ![Capture screen](Capture.png)
 
-## Try it without a tape
+### Manual setup
 
-Double-click **Tapehouse.cmd**, choose **Demo tape** under Video input, and click **Start recording**. After about 20 seconds of capture plus processing time, the Library opens with two clips and a continuous original. The demo uses a generated test pattern, a quiet tone and a shortened stop timer. Select your capture card before using a real tape.
+If WinGet is unavailable, install [64-bit Python 3.14](https://www.python.org/downloads/windows/) and [FFmpeg for Windows](https://ffmpeg.org/download.html) with DirectShow, libx264 and FLAC support. Put both `ffmpeg.exe` and `ffprobe.exe` on `PATH` or in a folder named `tools` beside `Tapehouse.cmd`. Then run the launcher. Tapehouse uses Windows DirectShow for live capture and Windows IMAPI for disc images.
 
-## Optional B70 VM
+### Hardware and troubleshooting
 
-Most users can leave the processor set to **This PC**. To use an Intel Arc Pro B70 in a Linux VM, copy `tapehouse.local.example.json` to `tapehouse.local.json` and set `b70_host` to your own SSH host or `user@host`. That local file is ignored by Git. `vision_port` defaults to 8080 and is used only for optional scene title suggestions; the vision server must run on the VM's loopback interface and provide the `/props`, `/v1/models`, and `/v1/chat/completions` endpoints. Restart Tapehouse after editing the file. Without a configured host, the B70 processor and title suggestion controls are unavailable.
+- **No card listed** — Close other capture software, connect the device, install its Windows driver and click refresh. If the device only works in its own app, record there and import the result.
+- **Black picture or dropped frames** — Try a lower frame rate or resolution. **Hardware** lets you select MJPEG, YUY2, NV12 or UYVY. Automatic leaves the input encoding to the driver. Tapehouse remembers the format and audio input for each video device after preview or capture.
+- **No sound** — Check the audio input. A USB line input can have a different name from the video device. Mono and stereo devices can use their native sample rate. For silent tapes, explicitly choose **No audio · record silence**.
+- **Slow recording** — Open **Hardware → Check encoders** to test sample frames at the selected size (1080p for Automatic). Automatic tries NVIDIA NVENC, Intel Quick Sync, AMD AMF, then software H.264. Selecting a particular GPU also falls back to CPU if the sample fails. If the actual recording fails, select CPU and try a short recording again.
+- **Importing files** — Tapehouse copies the first video and audio tracks into a new MKV without recompressing the picture. It adds silence when needed. The source stays in place. Allow space for a copy and the restored clips. Imports start as one scene. Use a finished file with streams compatible with MKV, even pixel dimensions and a normal video frame rate.
 
-The VM needs an Intel Arc Pro B70 with an OpenVINO capable driver, fish shell, `uv`, FFmpeg, ffprobe, and an SSH account reachable with an existing key and verified host identity. From the project folder, run `.venv\Scripts\python.exe b70.py install` while no job is running. For scene title suggestions, also run `.venv\Scripts\python.exe title_ai.py install`. The installers place workers under `~/.local/share/tapehouse` on your VM and download the optional speech model there.
+### Optional AI restoration
 
-### Gaming while Tapehouse runs
+Fast restoration uses CPU filters and skips neural models. **No picture filters** is the lightest option. For AI restoration on a compatible DirectML GPU, install [7-Zip](https://www.7-zip.org/), then open **Hardware → Install AI**. After setup choose **Recording and cleanup → AI restoration**. Try a short preview before processing a full tape. If the driver or GPU cannot run the models, switch to Fast.
 
-Choose **B70 VM** in the header before recording or restoring a tape. Tapehouse remembers your selection. For a job already running, click **Pause**, wait for the saved checkpoint, switch the processor, then choose **Library → Resume**. To return to local processing, select **This PC** the same way.
-
-* **B70 VM** uses CPU H.264 and FLAC for capture on Windows. The card and live preview work even if the VM is offline. After capture, Windows handles audio cleanup, decoding, resizing and final assembly. The VM runs the picture filters, OpenVINO AI models on the Intel Arc Pro B70 and H.264 encoding on its CPU. The NVIDIA encoder and DirectML are skipped. Gaming and restoration still share CPU and memory resources on the host.
-* Video frames travel over SSH to your local VM. The worker uses temporary memory for one encoded segment at a time. The original, audio, library and saved progress stay on Windows. The local AI server remains loaded and may share GPU time. Both the PC and VM must stay awake during restoration.
-* Tapehouse verifies the returned segments before updating the checkpoint, normally every 100 frames. If the VM disconnects, select **Resume** after reconnecting or use **This PC**. A short comparison preview can be regenerated. **This PC** uses DirectML for AI and NVIDIA encoding when available.
-* During AI restoration the VM prepares the next frame and finishes the preceding one while the B70 runs the neural networks. It keeps every frame in order. The time left in the current clip is separate from the batch estimate, which uses the measured processing rate after 50 frames. Both estimates reset on resume and can change with system load or footage.
-
-The worker uses the configured SSH account and verified host identity. No separate network service is required for restoration. To reinstall after changing worker code or models, run `.venv\Scripts\python.exe b70.py install` when no job is running.
+The optional installer downloads and verifies [DRUNet](https://github.com/AmusementClub/vs-mlrt/releases/tag/model-20211209) and Real-ESRGAN. To add Nomos8kSC, UltraSharp and Remacri after that, run `.venv\Scripts\python.exe setup_local.py upscalers` from the project folder.
 
 ## First tape
 
-1. Connect the VCR to the HDMI converter and feed its HDMI output to the capture card. Close other programs using the card.
+1. Connect your VCR to the capture adapter, using an HDMI converter if needed. Close other programs using the card.
 2. Click the free-space indicator at the top right to choose a recording folder. The default is **Videos\Tapehouse**. Use a local drive with ample free space. Changing the folder switches the library without moving previous recordings.
-3. Select your capture card's video and audio inputs. Match the capture format to the converter. Start with **720p at 59.94 fps** for a 720p NTSC converter or **720p at 50 fps** for 720p PAL. The app expects progressive output.
+3. Select your capture card's video and audio inputs. Start with Automatic or match the capture format to the converter. Try **720p at 59.94 fps** for a 720p NTSC converter or **720p at 50 fps** for 720p PAL. Filtered restoration deinterlaces recordings flagged as interlaced.
 4. Click **Start preview** and check framing and the audio meter. Preview shows five frames per second and does not play sound through your speakers. If the picture looks stretched horizontally, enable 4:3 correction under Recording and cleanup. Leave it off when the converter adds side bars. Check whether the preview badge recognizes your VCR's blank blue signal.
 5. Rewind. Add a name or notes if you like. Click **Start recording**, wait for the timer or **Waiting for picture**, then press Play on the VCR. Switching from preview reopens the capture card. Start recording first to keep the beginning of the tape.
 6. Record one minute of representative footage. Click **Stop recording**. Check speech sync, motion, framing and audio on both copies. Check space before capturing a full tape. At Balanced quality, budget about 4.4 GB per hour for the 1080p original and roughly 3.3 GB per hour for the restored video. Leave extra space for disc images. Actual sizes depend on the tape.
@@ -63,7 +66,7 @@ Blue detection is a visual estimate. Black, static, a floating logo or a convert
 
 ### Recording and cleanup
 
-- **Original.mkv** keeps the continuous input with no restoration filters. **This PC** uses 10-bit HEVC through NVIDIA NVENC when available, with H.264 software fallback. **B70 VM** uses software H.264. FLAC compresses the input audio without discarding samples. Existing FFV1 recordings still work.
+- **Original.mkv** keeps the continuous input with no restoration filters. Automatic uses 10-bit HEVC on supported NVIDIA hardware and H.264 otherwise. The SSH worker option uses CPU capture. Automatic input resolution uses the 1080p bitrate target. FLAC compresses the input audio without discarding samples. Existing FFV1 recordings still work.
 - **Clean-…/Clip-001.mp4** and subsequent clips use H.264 with stereo AAC. The originals are never overwritten.
 - **tape.json** stores title, notes, capture details, restoration settings, active clips and warnings. The archive includes it, so check notes before sharing.
 
@@ -112,13 +115,16 @@ For the [ASUS BW-16D1X-U](https://www.asus.com/us/motherboards-components/optica
 
 The preview plays local source files. Actual playback depends on the player. Open the finished ISO in a Blu-ray player with menus enabled or try a BD-RE first. Opening a single M2TS stream bypasses navigation.
 
-### Suggest scene titles on the B70
+### Suggest scene titles
 
-Open **Menu & preview → Suggest titles · B70**. Pick a row and click **Analyze scene**, or choose **Analyze all** for the clips included on this disc. You can optionally include the tape title and notes for context. Select a row to see the clues behind the suggestion. Edit the wording and check the titles you want. Existing titles start unchecked. Click **Use checked titles**, then **Save menu** in the main editor. Both video discs use these titles. **Stop** cancels the current analysis and leaves completed suggestions available for review.
+Open **Menu & preview → Suggest titles**. Manual titles always work. For suggestions, choose one of these options.
 
-For each restored clip, Tapehouse sends 5–16 pictures spread over the scene and the audio track in mono over the verified SSH connection to the local VM. The VM transcribes the audio with faster-whisper on its CPU, then sends the pictures and time-stamped speech to the local vision model on the configured port. Long transcripts are sampled across the clip. Suggestions can miss brief events or misinterpret tape noise. Check the footage before accepting a title. The helper keeps media and transcripts in memory and uses no cloud inference. The local model server has its own logging and caching settings.
+- **This PC · pictures** works with a local OpenAI-compatible vision server. Load a vision model, enter the loopback port and optionally the model ID. A blank ID uses the first entry from `/v1/models`. The server must accept image data URLs and JSON responses at `/v1/chat/completions` without an API key. Tapehouse sends sampled images and any selected notes to `127.0.0.1` only. Choose a server that processes them locally.
+- **SSH worker · pictures and speech** sends sampled images, mono audio and any selected notes to your configured worker. It transcribes speech with faster-whisper, then calls the vision server on that computer. See [Optional SSH worker](#optional-ssh-worker).
 
-This optional feature runs on demand and needs the B70 vision service online. It never starts or switches the model itself. For a new installation, run `.venv\Scripts\python.exe title_ai.py install` from the project folder to install the separate helper and download its speech model on the VM. This leaves the restoration environment untouched.
+Choose **Analyze scene** or **Analyze all**, edit the results and check the suggestions you want. Existing titles start unchecked. Select **Use checked titles**, then **Save menu**. Stop cancels analysis and keeps completed suggestions for review.
+
+### Burn or restore an image
 
 Use a writer that explicitly supports the media. For [Verbatim 100 GB M-DISC](https://www.verbatim-europe.com/en/product/43833?country=DK), check for both M-DISC and BDXL writing support. Try a rewritable disc in your specific standalone player before committing write-once media.
 
@@ -126,9 +132,18 @@ Open **each ISO** with the Windows burner button. Choose the drive, enable verif
 
 For multi-disc archives, copy every volume in one set into one new folder on a computer. Repeated instructions and manifests in the same set are identical. Open PowerShell there and run `.\Restore.ps1`. It combines split files, checks SHA-256 and recreates the clip folder for the library. Allow extra space for the reassembled recording and clip copies. Choose the restored folder's parent as the library folder. Watch samples from the restored original and the player disc.
 
+## Optional SSH worker
+
+Use this option to move picture restoration to another Linux machine or VM. The Windows PC handles capture, audio and assembly. Raw frames go over SSH. Both computers must stay awake and a fast local network helps. The worker uses CPU encoding and temporary space in `/dev/shm`.
+
+1. Set up OpenSSH key access and verify the host identity. Install `uv`, FFmpeg and ffprobe on the Linux host. For AI, first install the models on Windows. OpenVINO uses the first available GPU or falls back to its CPU device if no GPU is listed. Set `openvino_device` to a specific available device such as `CPU` or `GPU.0` to override this.
+2. Copy `tapehouse.local.example.json` to `tapehouse.local.json`, set `ssh_host` to your SSH alias or `user@host`, and restart Tapehouse. Existing `b70_host` settings still work. Git ignores this local file.
+3. From PowerShell in the project folder, run `.venv\Scripts\python.exe b70.py install` with no active jobs. **Repeat after updating the worker code or models.** Select **SSH worker** in the header before recording or restoring. To switch processors, pause, wait for a checkpoint, change processor and resume from Library.
+4. For speech-assisted titles, install `curl` on the worker and run `.venv\Scripts\python.exe title_ai.py install` from Windows. The helper downloads its speech model separately. Run a vision server on the worker's loopback interface at `vision_port` (default 8080) with `/props`, `/v1/models` and `/v1/chat/completions` enabled.
+
 ## Local setup and tests
 
-Built with Windows, Python 3.14, PySide6, pywin32, [FFmpeg and ffprobe](https://ffmpeg.org/ffmpeg-devices.html#dshow), Windows IMAPI, Pillow and [bdmvkit](https://github.com/kajisho5/bdmvkit). Video images use HDMV navigation and UDF 2.50. Setup downloads Python dependencies and the [vs-mlrt DPIR model package](https://github.com/AmusementClub/vs-mlrt/releases/tag/model-20211209). It checks package hashes and prepares a half-precision ONNX model for DirectML. Install 7-Zip in its default location for the first model setup. No cloud AI or footage upload is involved.
+Built with Python, PySide6, pywin32, FFmpeg, Pillow and [bdmvkit](https://github.com/kajisho5/bdmvkit). Video images use HDMV navigation and UDF 2.50.
 
 To rebuild after moving the project, install Python and FFmpeg with DirectShow on PATH and run **python setup_local.py** from this directory. Recreate the isolated environment if its interpreter location changed. Machine settings in `tapehouse.local.json` and recordings stay outside Git.
 

@@ -4,8 +4,5 @@ pywin32==312
 numpy==2.5.5
 scipy==1.18.1
 opencv-python-headless==5.1.0.95
-onnxruntime-directml==1.24.4
-onnx==1.24.0
-onnxconverter-common==1.16.0
 bdmvkit==1.0.0
 pillow==13.0.0

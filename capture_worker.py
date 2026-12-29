@@ -2,6 +2,7 @@
 
 import json
 import os
+import statistics
 import subprocess as sp
 import sys
 import tempfile
@@ -17,17 +18,25 @@ class FrameTiming:
     """Read FFmpeg presentation timestamps in input order, before encoder reordering."""
 
     def __init__(self, fps):
-        self.fps = Fraction(fps)
+        self.fps = Fraction(fps) if fps else None
+        self.intervals = []
         self.first = self.previous = self.step = None
         self.offset = 0
         self.gaps = 0
 
     def observe(self, pts, timebase):
         if self.first is None:
-            self.step = float(1 / (self.fps * Fraction(timebase)))
             self.first = pts
-        # Allow the initial device clock and audio/video synchronization to settle.
-        elif pts - self.first >= float(self.fps) * self.step and pts - self.previous > self.step * 1.5:
+            self.second = float(1 / Fraction(timebase))
+            if self.fps:
+                self.step = self.second / float(self.fps)
+        elif self.step is None:
+            # For driver-negotiated inputs estimate cadence from the first dozen intervals.
+            if pts > self.previous:
+                self.intervals.append(pts - self.previous)
+                if len(self.intervals) >= 12:
+                    self.step = statistics.median(self.intervals)
+        elif pts - self.first >= self.second and pts - self.previous > self.step * 1.5:
             self.gaps += 1
         self.previous = pts
 

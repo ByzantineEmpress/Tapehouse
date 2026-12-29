@@ -14,7 +14,9 @@ BIN = ENV / "Scripts"
 TOOLS = ROOT / "tools"
 MODEL_URL = "https://github.com/AmusementClub/vs-mlrt/releases/download/model-20211209/dpir_v3.7z"
 MODEL_SHA = "36efca77d215e8281140c94f22e0d461d2db368ebe0919ccde652bc10160e1f9"
-DETAIL_URL = "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx"
+DETAIL_URL = (
+    "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx"
+)
 DETAIL_SHA = "1940a93ee08283a0a7286183186357b1688fe9fa8ede74604b424586aaddf112"
 EXTRA_UPSCALERS = [
     (
@@ -45,7 +47,7 @@ def prepare_model():
 
     raw = TOOLS / "drunet_gray.onnx"
     if not raw.exists():
-        seven = Path("C:/Program Files/7-Zip/7z.exe")
+        seven = Path(shutil.which("7z") or "C:/Program Files/7-Zip/7z.exe")
         if not seven.is_file():
             raise RuntimeError("Install 7-Zip to extract the local AI model.")
         archive = TOOLS / "dpir_v3.7z"
@@ -78,8 +80,11 @@ def prepare_detail_model():
 
     raw = TOOLS / "realesr-general-x4v3.onnx"
     if not raw.exists():
-        urllib.request.urlretrieve(DETAIL_URL, raw)
+        tmp = raw.with_suffix(".download")
+        urllib.request.urlretrieve(DETAIL_URL, tmp)
+        tmp.replace(raw)
     if hashlib.sha256(raw.read_bytes()).hexdigest() != DETAIL_SHA:
+        raw.unlink()
         raise RuntimeError("Unexpected detail model checksum.")
     net = onnx.load(raw)
     half = float16.convert_float_to_float16(net, keep_io_types=False)
@@ -128,9 +133,13 @@ def shortcut():
 
 
 def setup():
+    if sys.platform != "win32" or sys.maxsize <= 2**32:
+        raise RuntimeError("Tapehouse requires 64-bit Python on Windows.")
     for name in ["ffmpeg", "ffprobe"]:
-        if not shutil.which(name):
-            raise RuntimeError(f"{name} is missing. Install FFmpeg with DirectShow and restart setup.")
+        if not shutil.which(name) and not (TOOLS / f"{name}.exe").exists():
+            raise RuntimeError(
+                f"{name} is missing. Put ffmpeg.exe and ffprobe.exe in the tools folder or on PATH."
+            )
     if not (BIN / "python.exe").exists():
         venv.create(ENV, with_pip=True)
     sp.check_call(
@@ -138,13 +147,28 @@ def setup():
     )
     TOOLS.mkdir(exist_ok=True)
     sp.check_call([str(BIN / "python.exe"), __file__, "shortcut"])
-    sp.check_call([str(BIN / "python.exe"), __file__, "model"])
-    sp.check_call([str(BIN / "python.exe"), __file__, "detail"])
-    sp.check_call([str(BIN / "python.exe"), __file__, "upscalers"])
+
+
+def install_ai():
+    """Run inside Tapehouse's environment. Keep optional neural models out of core setup."""
+    TOOLS.mkdir(exist_ok=True)
+    if not (TOOLS / "drunet_gray.onnx").exists() and not (
+        shutil.which("7z") or Path("C:/Program Files/7-Zip/7z.exe").is_file()
+    ):
+        raise RuntimeError("Install 7-Zip, then try again. Fast restoration works without it.")
+    sp.check_call([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements-ai.txt")])
+    if not (TOOLS / "drunet-fp16.onnx").is_file():
+        print("Preparing the DRUNet denoiser…", flush=True)
+        prepare_model()
+    if not (TOOLS / "realesr-general-x4v3-fp16.onnx").is_file():
+        print("Preparing Real-ESRGAN…", flush=True)
+        prepare_detail_model()
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["shortcut"]:
+    if sys.argv[1:] == ["ai"]:
+        install_ai()
+    elif sys.argv[1:] == ["shortcut"]:
         shortcut()
     elif sys.argv[1:] == ["model"]:
         prepare_model()

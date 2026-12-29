@@ -62,7 +62,9 @@ class TitleTests(unittest.TestCase):
         ):
             title_worker.vision_model()
 
-    def test_review_suggestions(self):
+    @patch("title_dialog.QSettings")
+    def test_review_suggestions(self, settings):
+        settings.return_value.value.side_effect = lambda key, default: default
         app = QApplication.instance() or QApplication([])
         parent = QDialog()
         parent.tracks = [0, 1]

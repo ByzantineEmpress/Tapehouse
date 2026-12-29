@@ -2,21 +2,24 @@
 
 import threading
 
-from PySide6.QtCore import QObject, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
 )
 
+import b70
 import title_ai
 
 
@@ -29,7 +32,7 @@ class Events(QObject):
 class TitleDialog(QDialog):
     def __init__(self, editor):
         super().__init__(editor)
-        self.setWindowTitle("Suggest scene titles · B70")
+        self.setWindowTitle("Suggest scene titles")
         self.resize(880, 585)
         self.tracks = editor.tracks
         self.results = editor.suggestions
@@ -50,11 +53,28 @@ class TitleDialog(QDialog):
             return widget
 
         label("Suggest scene titles", "heading")
-        label(
-            "The B70 VM reviews sampled pictures and transcribes the restored audio locally. "
-            "Edit any suggestion, then check the titles you want to use.",
-            "caption",
-        )
+        self.prefs = QSettings("Tapehouse", "Recorder")
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        self.source = QComboBox()
+        self.source.addItem("This PC · pictures")
+        if b70.HOST:
+            self.source.addItem("SSH worker · pictures and speech")
+            self.source.setCurrentIndex(int(self.prefs.value("title_source", "ssh") == "ssh"))
+        controls.addWidget(self.source)
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setPrefix("Port ")
+        self.port.setValue(int(self.prefs.value("title_port", 8080)))
+        self.port.setAccessibleName("Local vision server port")
+        self.model = QLineEdit(self.prefs.value("title_model", ""))
+        self.model.setPlaceholderText("Model ID · blank uses first available")
+        self.model.setAccessibleName("Local vision model ID")
+        controls.addWidget(self.port)
+        controls.addWidget(self.model, 1)
+        self.help_text = label("", "caption")
+        self.source.currentIndexChanged.connect(self.update_source)
+        self.update_source()
         self.notes = QCheckBox("Include the tape title and notes as context")
         self.notes.setEnabled(bool(self.context))
         layout.addWidget(self.notes)
@@ -118,6 +138,17 @@ class TitleDialog(QDialog):
             self.show_result(row, result)
         self.update_apply()
 
+    def update_source(self):
+        local = self.source.currentIndex() == 0
+        self.port.setVisible(local)
+        self.model.setVisible(local)
+        self.help_text.setText(
+            "Start an OpenAI-compatible vision server on this PC. Only sampled pictures and any "
+            "context you select go to 127.0.0.1 on the port above."
+            if local
+            else "The SSH worker receives sampled pictures, restored audio and any context you select."
+        )
+
     def edited(self, row, text):
         self.table.selectRow(row)
         empty_before = not self.checks[row].isEnabled()
@@ -131,7 +162,11 @@ class TitleDialog(QDialog):
         self.one.setText(f"Analyze scene {row + 1:02}")
         result = self.results.get(row)
         if result:
-            speech = "Speech detected" if result["speech"] else "No clear speech"
+            speech = (
+                "Pictures only"
+                if result.get("pictures_only")
+                else ("Speech detected" if result["speech"] else "No clear speech")
+            )
             self.reason.setText(f"{result['frames']} pictures  ·  {speech}  ·  {result['reason']}")
         else:
             self.reason.setText("Select a scene to see what the AI noticed.")
@@ -165,6 +200,12 @@ class TitleDialog(QDialog):
         events.done.connect(self.finished_work)
         self.set_running(True)
         context = self.context if self.notes.isChecked() else ""
+        local = self.source.currentIndex() == 0
+        self.prefs.setValue("title_source", "local" if local else "ssh")
+        self.prefs.setValue("title_port", self.port.value())
+        self.prefs.setValue("title_model", self.model.text().strip())
+        port = self.port.value() if local else None
+        model = self.model.text().strip()
         tracks = self.tracks
 
         def work():
@@ -176,7 +217,10 @@ class TitleDialog(QDialog):
                         context,
                         stop,
                         lambda text, p=prefix: events.progress.emit(p + text),
+                        local_port=port,
+                        model=model,
                     )
+                    result["pictures_only"] = local
                 except InterruptedError:
                     events.done.emit("Stopped. Completed suggestions are available for review.")
                     return
@@ -189,7 +233,7 @@ class TitleDialog(QDialog):
         QThreadPool.globalInstance().start(work)
 
     def set_running(self, running):
-        for widget in (self.one, self.all, self.notes):
+        for widget in (self.one, self.all, self.notes, self.source, self.port, self.model):
             widget.setDisabled(running or (widget is self.notes and not self.context))
         self.cancel.setVisible(running)
         self.cancel.setEnabled(running)

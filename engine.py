@@ -6,18 +6,33 @@ import os
 import re
 import shutil
 import subprocess as sp
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
 HIDDEN = getattr(sp, "CREATE_NO_WINDOW", 0)
+TOOLS = Path(__file__).resolve().parent / "tools"
+if os.name == "nt" and (TOOLS / "ffmpeg.exe").is_file() and (TOOLS / "ffprobe.exe").is_file():
+    os.environ["PATH"] = str(TOOLS) + os.pathsep + os.environ.get("PATH", "")
 DEMO = "Demo tape • simulated signal"
 WIDTH, HEIGHT, RATE = 640, 360, 5
+AUTO = "Automatic · device default"
+SILENT = "No audio · record silence"
+INPUT_TYPES = {
+    "Automatic": [],
+    "MJPEG": ["-vcodec", "mjpeg"],
+    "YUY2": ["-pixel_format", "yuyv422"],
+    "NV12": ["-pixel_format", "nv12"],
+    "UYVY": ["-pixel_format", "uyvy422"],
+}
 FORMATS = {
+    AUTO: (None, None),
     "720p  ·  59.94 fps": ("1280x720", "60000/1001"),
     "1080p  ·  59.94 fps": ("1920x1080", "60000/1001"),
     "720p  ·  50 fps": ("1280x720", "50"),
@@ -27,6 +42,17 @@ FORMATS = {
     "480p  ·  59.94 fps": ("720x480", "60000/1001"),
     "576p  ·  50 fps": ("720x576", "50"),
 }
+for height, width, rates in [
+    (480, 720, ["30000/1001", "30"]),
+    (576, 720, ["25"]),
+    (480, 640, ["30000/1001", "30", "60"]),
+    (720, 1280, ["25", "30", "60"]),
+    (1080, 1920, ["25", "30", "60"]),
+]:
+    for rate in rates:
+        label = "640×480" if width == 640 else f"{height}p"
+        fps_label = f"{float(Fraction(rate)):.2f}".rstrip("0").rstrip(".")
+        FORMATS[f"{label}  ·  {fps_label} fps"] = (f"{width}x{height}", rate)
 FF = ["ffmpeg", "-hide_banner", "-nostats", "-n"]
 SIZES = {"Compact": (3, 4, 6), "Balanced": (4, 6, 9), "High quality": (6, 9, 14)}
 RESTORE = ["AI restoration", "Fast restoration", "No picture filters"]
@@ -52,10 +78,25 @@ def devices():
     )
     entries = re.findall(r'"(.+)" \((video|audio)\)', result.stderr.decode(errors="replace"))
     video, audio = [[name for name, kind in entries if kind == k] for k in ("video", "audio")]
-    return (
-        sorted(video, key=lambda n: "Live Gamer" not in n),
-        sorted(audio, key=lambda n: ("Not To Use" in n, "HDMI" not in n)),
-    )
+    return sorted(
+        video, key=lambda n: bool(re.search("webcam|integrated camera", n, re.IGNORECASE))
+    ), audio
+
+
+def matching_audio(video, inputs):
+    """Prefer a matching device name, then a capture input over a built-in mic."""
+
+    def score(name):
+        common = set(re.findall(r"\w+", video.lower())) & set(re.findall(r"\w+", name.lower()))
+        return (
+            "not to use" not in name.lower(),
+            len(common - {"video", "audio", "device", "usb"}),
+            bool(re.search("hdmi|capture|line in|usb", name, re.IGNORECASE)),
+        )
+
+    best = max(inputs, key=score, default="")
+    usable, overlap, capture_input = score(best)
+    return best if usable and (overlap or capture_input) else ""
 
 
 @dataclass
@@ -70,7 +111,7 @@ class Settings:
     correct_aspect: bool = False
     gap: float = 3.0
     quality: str = "Balanced"
-    restoration: str = RESTORE[0]
+    restoration: str = RESTORE[1]
     strength: str = "Balanced"
     detail_boost: str = "Balanced"
     upscaler: str = UPSCALERS[0]
@@ -78,16 +119,28 @@ class Settings:
     hiss: str = "Gentle"
     edge: int = 0
     use_vm: bool = False
+    input_type: str = "Automatic"
+    encoder: str = "Auto"
 
 
 def mbps(mode, quality):
-    return SIZES[quality][2 if mode.startswith("1080") else 1 if mode.startswith("720") else 0]
+    return SIZES[quality][
+        2 if mode == AUTO or mode.startswith("1080") else 1 if mode.startswith("720") else 0
+    ]
 
 
-def encoder_args(rate, gpu, original=True):
-    if gpu:
-        codec = "hevc_nvenc" if original else "h264_nvenc"
-        pix = "p010le" if original else "yuv420p"
+ENCODERS = {
+    "Auto": "Automatic",
+    "nvenc": "NVIDIA NVENC",
+    "qsv": "Intel Quick Sync",
+    "amf": "AMD AMF",
+    "cpu": "CPU · software H.264",
+}
+
+
+def encoder_args(rate, codec):
+    if codec.endswith("_nvenc"):
+        pix = "p010le" if codec == "hevc_nvenc" else "yuv420p"
         args = [
             "-c:v",
             codec,
@@ -104,6 +157,8 @@ def encoder_args(rate, gpu, original=True):
             "-multipass",
             "qres",
         ]
+    elif codec in ("h264_qsv", "h264_amf"):
+        args = ["-c:v", codec, "-pix_fmt", "nv12"]
     else:
         args = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
     return args + [
@@ -119,13 +174,13 @@ def encoder_args(rate, gpu, original=True):
 
 
 @lru_cache
-def gpu_available(original=True):
-    # Test actual driver/encoder availability before opening the capture device.
+def encoder_works(codec, size):
+    # A build may list an encoder even when its driver or hardware is absent.
     try:
         test = sp.run(
             FF
-            + ["-loglevel", "error", "-f", "lavfi", "-i", "color=s=640x360", "-frames:v", "2"]
-            + encoder_args(6, True, original)
+            + ["-loglevel", "error", "-f", "lavfi", "-i", f"color=s={size}", "-frames:v", "6"]
+            + encoder_args(6, codec)
             + ["-f", "null", "-"],
             capture_output=True,
             check=False,
@@ -133,8 +188,27 @@ def gpu_available(original=True):
             timeout=10,
         )
         return test.returncode == 0
-    except sp.TimeoutExpired:
+    except (OSError, sp.TimeoutExpired):
         return False
+
+
+def select_encoder(preference, size, original=False):
+    for vendor in ("nvenc", "qsv", "amf"):
+        if preference not in ("Auto", vendor):
+            continue
+        if original and vendor == "nvenc" and encoder_works("hevc_nvenc", size):
+            return "hevc_nvenc"
+        codec = "h264_" + vendor
+        if encoder_works(codec, size):
+            return codec
+    return "libx264"
+
+
+def capture_encoder(cfg):
+    if cfg.use_vm:
+        return "libx264"
+    size = "640x360" if cfg.video == DEMO else FORMATS[cfg.mode][0] or "1920x1080"
+    return select_encoder(cfg.encoder, size, original=True)
 
 
 def timestamp(seconds):
@@ -164,16 +238,79 @@ def load(folder):
     return json.loads((folder / "tape.json").read_text(encoding="utf8"))
 
 
-def probe(path):
+def media_info(path, *, require_audio=True):
     raw = sp.check_output(
         ["ffprobe", "-v", "error", "-of", "json", "-show_format", "-show_streams", str(path)],
         creationflags=HIDDEN,
         stderr=sp.PIPE,
     )
     data = json.loads(raw)
-    if not {"audio", "video"} <= {s["codec_type"] for s in data["streams"]}:
+    kinds = {s["codec_type"] for s in data["streams"]}
+    if "video" not in kinds or (require_audio and "audio" not in kinds):
         raise ValueError("Missing picture or audio. Check the capture inputs.")
-    return float(data["format"]["duration"])
+    return data
+
+
+def probe(path):
+    return float(media_info(path)["format"]["duration"])
+
+
+def video_mode(stream):
+    fps = float(Fraction(stream["r_frame_rate"]))
+    rate = f"{fps:.2f}".rstrip("0").rstrip(".")
+    return f"{stream['width']}×{stream['height']}  ·  {rate} fps"
+
+
+def import_recording(source, root, settings, stop, emit):
+    """Copy an existing capture into a new library entry without recompressing the picture."""
+    info = media_info(source, require_audio=False)
+    duration = float(info["format"].get("duration", 0))
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Choose a finished recording with a known duration.")
+    audio = any(s["codec_type"] == "audio" for s in info["streams"])
+    root.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(root).free < source.stat().st_size + 1_000_000_000:
+        raise ValueError("Choose a library drive with space for a copy of the recording.")
+    now = datetime.now()
+    folder = root / (now.strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:6])
+
+    def progress(fraction):
+        emit("progress", {"title": "Importing recording", "detail": source.name, "fraction": fraction})
+
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        work = Path(tmp)
+        original = work / "Original.mkv"
+        cmd = FF + ["-v", "error", "-progress", "pipe:1", "-i", str(source)]
+        if not audio:
+            cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        cmd += ["-map", "0:V:0", "-map", "0:a:0" if audio else "1:a", "-c:v", "copy"]
+        cmd += ["-c:a", "copy"] if audio else ["-c:a", "flac", "-t", str(duration)]
+        run([*cmd, str(original)], stop, progress, duration)
+        copied = media_info(original)
+        video = next(s for s in copied["streams"] if s["codec_type"] == "video")
+        seconds = float(copied["format"]["duration"])
+        if video["width"] % 2 or video["height"] % 2 or not 0 < Fraction(video["r_frame_rate"]) <= 120:
+            raise ValueError("Use video with even dimensions and a frame rate up to 120 fps.")
+        save(
+            work,
+            {
+                **settings,
+                "title": source.stem,
+                "notes": "",
+                "created": now.isoformat(timespec="seconds"),
+                "video": "Imported recording",
+                "capture_codec": video["codec_name"].upper(),
+                "mode": video_mode(video),
+                "duration": seconds,
+                "clips": [[0, seconds]],
+                "status": "Original saved",
+                "warnings": [] if audio else ["Source has no audio. Added a silent track."],
+            },
+        )
+        if stop.is_set():
+            raise InterruptedError("Import cancelled.")
+        work.rename(folder)
+    emit("imported", folder)
 
 
 def blue(frame):
@@ -251,7 +388,7 @@ def capture_cmd(cfg, original=None):
     else:
         size, fps = FORMATS[cfg.mode]
         if not cfg.audio:
-            raise ValueError("Select the HDMI audio input first.")
+            raise ValueError("Select an audio input or choose No audio to record silence.")
         cmd += [
             "-thread_queue_size",
             "256",
@@ -259,20 +396,16 @@ def capture_cmd(cfg, original=None):
             "dshow",
             "-rtbufsize",
             "512M",
-            "-pixel_format",
-            "yuyv422",
-            "-video_size",
-            size,
-            "-framerate",
-            fps,
-            "-sample_rate",
-            "48000",
-            "-channels",
-            "2",
-            "-i",
-            f"video={cfg.video}:audio={cfg.audio}",
+            *INPUT_TYPES[cfg.input_type],
         ]
-        audio = "0:a"
+        if size:
+            cmd += ["-video_size", size, "-framerate", fps]
+        if cfg.audio == SILENT:
+            cmd += ["-i", f"video={cfg.video}", "-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+            audio = "1:a"
+        else:
+            cmd += ["-i", f"video={cfg.video}:audio={cfg.audio}"]
+            audio = "0:a"
     if original:
         # Fan out inside one filtergraph; dual direct -map 0:v:0 outputs deadlock
         # with DirectShow when the encoder buffers >= 6 frames (NVENC/x264 defaults).
@@ -283,7 +416,7 @@ def capture_cmd(cfg, original=None):
             "[rec]",
             "-map",
             audio,
-            *encoder_args(mbps(cfg.mode, cfg.quality), not cfg.use_vm and gpu_available()),
+            *encoder_args(mbps(cfg.mode, cfg.quality), capture_encoder(cfg)),
             "-fps_mode",
             "passthrough",
             "-c:a",
@@ -327,6 +460,8 @@ def capture_cmd(cfg, original=None):
 
 def capture(cfg, root, record, stop, emit):
     folder = None
+    if cfg.video != DEMO and not cfg.audio:
+        raise ValueError("Select an audio input or choose No audio to record silence.")
     if record:
         root.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(root).free < 5e9:
@@ -334,9 +469,11 @@ def capture(cfg, root, record, stop, emit):
         now = datetime.now()
         folder = root / (now.strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:6])
         folder.mkdir()
+        codec = capture_encoder(cfg)
         data = dict(
             asdict(cfg),
-            capture_codec="HEVC" if not cfg.use_vm and gpu_available() else "H.264",
+            capture_codec="HEVC" if codec.startswith("hevc") else "H.264",
+            capture_encoder=codec,
             video_mbps=mbps(cfg.mode, cfg.quality),
             created=now.isoformat(timespec="seconds"),
             status="Incomplete",
@@ -438,10 +575,15 @@ def capture(cfg, root, record, stop, emit):
         if not record and stop.is_set() and not reason:
             return
         raise RuntimeError(
-            reason or "Capture interrupted. Check the source and format.\n" + "\n".join(log[-5:])
+            reason or "Capture interrupted. Close other capture apps. Try Automatic format, "
+            "MJPEG for a USB card, or CPU encoding in Hardware.\n" + "\n".join(log[-5:])
         )
     if folder:
-        duration = probe(original)
+        info = media_info(original)
+        duration = float(info["format"]["duration"])
+        if cfg.mode == AUTO and cfg.video != DEMO:
+            stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+            data["mode"] = video_mode(stream)
         clips = detector.clips(duration) if cfg.auto else [[0.0, duration]]
         data.update(
             duration=duration,
@@ -734,6 +876,7 @@ def clean(
     resume=False,
     clip_indices=None,
     use_vm=False,
+    encoder="Auto",
 ):
     from restoration import render, render_resumable
 
@@ -752,6 +895,7 @@ def clean(
             **data,
             **(settings or {}),
             "use_vm": use_vm,
+            "encoder": encoder,
         }
         duration = probe(original)
         start = max(0, min(float(sample), duration - 0.5))
@@ -849,6 +993,7 @@ def clean(
 
     # Processing location belongs to this run, never to imported tape metadata.
     options["use_vm"] = use_vm
+    options["encoder"] = encoder
 
     def save_state():
         job["updated"] = datetime.now().isoformat(timespec="seconds")

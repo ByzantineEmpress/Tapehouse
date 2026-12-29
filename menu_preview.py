@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-import b70
 import disc_menu as menu
 import discs
 import engine
@@ -271,7 +270,7 @@ class MenuEditor(QDialog):
         self.enter_button = button("OK", self.activate)
         remote.addWidget(self.enter_button)
         foot = QHBoxLayout()
-        self.ai_button = button("Suggest titles · B70", self.suggest_titles)
+        self.ai_button = button("Suggest titles", self.suggest_titles)
         self.ai_button.setEnabled(False)
         foot.addWidget(self.ai_button)
         note = label(
@@ -309,7 +308,7 @@ class MenuEditor(QDialog):
         if not self.stop.is_set():
             self.tracks, self.thumbs = thumbs
             self.review.setEnabled(True)
-            self.ai_button.setEnabled(bool(b70.HOST))
+            self.ai_button.setEnabled(True)
             self.thumbnail_status()
             self.refresh()
 

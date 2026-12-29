@@ -1,4 +1,4 @@
-"""Private B70 title helper. One SSH session per scene, no media files or external APIs."""
+"""Scene suggestions from a loopback vision server, optionally with speech on an SSH worker."""
 
 import http.client
 import json
@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parent
 def local_request(path, body=None):
     # Do not follow redirects or use proxies, even if configured for the VM.
     conn = http.client.HTTPConnection(
-        "127.0.0.1", int(os.environ.get("TAPEHOUSE_VISION_PORT", "8080")),
+        "127.0.0.1",
+        int(os.environ.get("TAPEHOUSE_VISION_PORT", "8080")),
         timeout=600 if body else 10,
     )
     try:
@@ -30,22 +31,21 @@ def local_request(path, body=None):
         response = conn.getresponse()
         if response.status != 200:
             raise ValueError(
-                f"B70 local model returned HTTP {response.status}. Check vision support and availability."
+                f"Local model returned HTTP {response.status}. Check the model name and vision support."
             )
         return json.loads(response.read(1024 * 1024))
     finally:
         conn.close()
 
 
-def vision_model():
+def vision_model(*, check_props=True):
     try:
-        props = local_request("/props")
-        if props.get("modalities", {}).get("vision") is False:
-            raise ValueError("Load a vision-capable model on the B70 and try again.")
+        if check_props and local_request("/props").get("modalities", {}).get("vision") is False:
+            raise ValueError("Load a vision-capable model and try again.")
         return local_request("/v1/models")["data"][0]["id"]
     except (OSError, KeyError, IndexError, http.client.HTTPException) as exc:
         raise ValueError(
-            "The B70 vision server is offline. Start the local AI on the VM and retry."
+            "The vision server is offline or has no model loaded. Check the port and load a vision model."
         ) from exc
 
 
@@ -161,12 +161,16 @@ def receive(inbox):
         inbox.put(data)
 
 
-def run():
-    model = vision_model()
+def run(pictures_only=False):
+    model = None if pictures_only else vision_model()
     inbox = queue.Queue(maxsize=1)
     threading.Thread(target=receive, args=(inbox,), daemon=True).start()
     emit(ready=True)
     header = json.loads(inbox.get())
+    if pictures_only:
+        model = header.get("model") or vision_model(check_props=False)
+        emit(result=suggest(model, header, []))
+        return
     recognizer = recognition()
     lines, offset, overlap = [], 0, b""
     while True:
@@ -184,8 +188,12 @@ def run():
 
 if __name__ == "__main__":
     try:
-        run()
+        if sys.argv[1:2] == ["pictures"]:
+            os.environ["TAPEHOUSE_VISION_PORT"] = str(int(sys.argv[2]))
+            run(pictures_only=True)
+        else:
+            run()
     except ValueError as exc:
         emit(error=str(exc))
     except (OSError, ImportError, RuntimeError, KeyError, http.client.HTTPException):
-        emit(error="B70 title analysis failed. Check the speech worker and the local vision server.")
+        emit(error="Title analysis failed. Check your local vision server and selected model.")
