@@ -1,0 +1,2057 @@
+import ctypes
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+from PySide6.QtCore import (
+    QLockFile,
+    QObject,
+    QSettings,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QTime,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import QColor, QDesktopServices, QImage
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QTextEdit,
+    QTimeEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+import b70
+import capture_worker
+import discs
+import engine as eng
+import processing
+from art import CORAL, GREY, INK, WHITE, Logo, Meter, Screen, Switch, icon
+from comparison import Comparison, Pair
+
+BASE = Path(__file__).resolve().parent
+
+
+def box(horizontal=False, gap=12, pad=0):
+    layout = QHBoxLayout() if horizontal else QVBoxLayout()
+    layout.setSpacing(gap)
+    layout.setContentsMargins(pad, pad, pad, pad)
+    return layout
+
+
+def row(*items, gap=10):
+    layout = box(True, gap)
+    for item in items:
+        if item is None:
+            layout.addStretch()
+        elif isinstance(item, tuple):
+            layout.addWidget(*item)
+        else:
+            layout.addWidget(item)
+    return layout
+
+
+def label(text, style="", wrap=False):
+    w = QLabel(text)
+    w.setTextFormat(Qt.PlainText)
+    w.setObjectName(style)
+    w.setWordWrap(wrap)
+    return w
+
+
+def glyph(name, color=GREY, size=18):
+    w = label("")
+    w.setPixmap(icon(name, color).pixmap(size, size))
+    w.setFixedSize(size, size)
+    return w
+
+
+def button(text, action, symbol="", style=""):
+    w = QPushButton(text)
+    w.setObjectName(style)
+    if symbol:
+        w.setIcon(icon(symbol, INK if style == "main" else GREY if style == "plain" else WHITE))
+        w.setIconSize(QSize(18, 18))
+    w.setCursor(Qt.PointingHandCursor)
+    w.clicked.connect(lambda: action())
+    return w
+
+
+def panel(pad=22, gap=14):
+    w = QFrame()
+    w.setObjectName("panel")
+    layout = box(False, gap, pad)
+    w.setLayout(layout)
+    return w, layout
+
+
+def combo(values):
+    w = QComboBox()
+    w.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+    w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    w.addItems(list(values))
+    return w
+
+
+def field(layout, title, control, stretch=0):
+    pair = box(False, 6)
+    pair.addWidget(label(title, "caption"))
+    pair.addWidget(control)
+    layout.addLayout(pair, stretch)
+
+
+def divider():
+    w = QFrame()
+    w.setObjectName("divider")
+    w.setFixedHeight(1)
+    return w
+
+
+def open_path(path):
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
+
+
+def details(parent, title, notes):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Tape details")
+    dialog.setMinimumWidth(450)
+    layout = box(False, 18, 24)
+    dialog.setLayout(layout)
+    name = QLineEdit(title)
+    name.setPlaceholderText("Untitled tape")
+    body = QTextEdit()
+    body.setPlainText(notes)
+    body.setPlaceholderText("Dates, people, places, tape label…")
+    field(layout, "Tape name", name)
+    field(layout, "Notes", body)
+    layout.addLayout(
+        row(
+            None,
+            button("Cancel", dialog.reject),
+            button("Save details", dialog.accept, "check", "main"),
+        )
+    )
+    if dialog.exec():
+        return name.text().strip(), body.toPlainText().strip()
+
+
+def restoration_fields(ui, opts):
+    method = combo(eng.RESTORE)
+    method.setCurrentText(opts.get("restoration", eng.RESTORE[0]))
+    strength = combo(eng.STRENGTHS)
+    strength.setCurrentText(opts.get("strength", "Balanced"))
+    top = box(True, 12)
+    field(top, "Picture cleanup", method)
+    field(top, "Cleanup strength", strength)
+    ui.addLayout(top)
+    detail_boost = combo(eng.DETAIL_BOOST)
+    detail_boost.setCurrentText(opts.get("detail_boost", "Balanced"))
+    upscaler = combo(eng.UPSCALERS)
+    upscaler.setCurrentText(opts.get("upscaler", eng.UPSCALERS[0]))
+    hiss = combo(eng.HISS)
+    hiss.setCurrentText(opts.get("hiss", "Gentle"))
+    edge = combo(
+        ["Keep full frame", "Trim bottom 1%", "Trim bottom 2%", "Trim bottom 4%", "Trim bottom 6%"]
+    )
+    edges = [0, 1, 2, 4, 6]
+    edge.setCurrentIndex(edges.index(opts["edge"]) if opts.get("edge", 0) in edges else 0)
+    mid = box(True, 12)
+    field(mid, "AI upscaler", upscaler, 3)
+    field(mid, "Detail blend", detail_boost, 2)
+    ui.addLayout(mid)
+    pair = box(True, 12)
+    field(pair, "Tape hiss", hiss)
+    field(pair, "Tracking noise", edge)
+    ui.addLayout(pair)
+    ui.addWidget(
+        label(
+            "New restorations process the picture at source height, including 1080p. Real-ESRGAN is fastest. Nomos8kSC favors natural texture.",
+            "hint",
+            True,
+        )
+    )
+    levels = QCheckBox("Auto levels and color recovery (highlight roll-off, white balance)")
+    levels.setChecked(bool(opts.get("auto_levels", True)))
+    ui.addWidget(levels)
+
+    def update():
+        active = method.currentIndex() != 2
+        edge.setEnabled(active)
+        strength.setEnabled(active)
+        detail_boost.setEnabled(active)
+        upscaler.setEnabled(active and detail_boost.currentText() != "Off")
+        levels.setEnabled(active)
+
+    method.currentIndexChanged.connect(update)
+    detail_boost.currentIndexChanged.connect(update)
+    update()
+    aspect = QCheckBox("Restore stretched picture to 4:3 in cleaned clips")
+    aspect.setChecked(opts.get("correct_aspect", False))
+    ui.addWidget(aspect)
+    return lambda: {
+        "restoration": method.currentText(),
+        "strength": strength.currentText(),
+        "detail_boost": detail_boost.currentText(),
+        "upscaler": upscaler.currentText(),
+        "auto_levels": levels.isChecked(),
+        "hiss": hiss.currentText(),
+        "edge": edges[edge.currentIndex()],
+        "correct_aspect": aspect.isChecked(),
+    }
+
+
+class Events(QObject):
+    update = Signal(str, object)
+    input_update = Signal(str, object)
+    drive = Signal(str)
+
+
+class Window(QMainWindow):
+    def __init__(self, external=None):
+        super().__init__()
+        self.setWindowTitle("Tapehouse  ·  VHS Recorder")
+        self.setWindowIcon(icon("tape", CORAL))
+        self.setMinimumSize(960, 620)
+        self.resize(1230, 820)
+        self.prefs = QSettings("Tapehouse", "Recorder")
+        videos = Path(QStandardPaths.writableLocation(QStandardPaths.MoviesLocation))
+        self.root = Path(self.prefs.value("folder", str(videos / "Tapehouse")))
+        self.events = Events()
+        self.events.update.connect(self.event_received)
+        self.events.input_update.connect(self.input_received)
+        self.events.drive.connect(self.drive_result)
+        self.mode = ""
+        self.input_mode = ""
+        self.input_stopping = False
+        self.input_stop = threading.Event()
+        self.recorded = None
+        self.queue = processing.Queue(self.prefs)
+        self.external = external
+        self.yielding = False
+        self.queue_message = ""
+        self.queue_dialog = None
+        self.notes = ""
+        self.pending = None
+        self.latest = None
+        self.pending_sample = None
+        self.result = None
+        self.stop = threading.Event()
+        self.pause_event = threading.Event()
+        self.stopping = False
+        self.pausing = False
+        self.is_sample = False
+        self.discard_on_cancel = False
+        self.close_after_pause = False
+        self.active_job_folder = None
+        self.clip_checks = {}
+        self._syncing_clips = False
+        self.job_started = 0.0
+        self.job_detail = ""
+        self.job_busy = False
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        layout = box(False, 0)
+        root.setLayout(layout)
+        self.stack = QStackedWidget()
+        header = QFrame()
+        header.setObjectName("header")
+        nav = row(Logo(), label("Tapehouse", "brand"), None, gap=7)
+        self.tabs = []
+        for idx, (title, symbol) in enumerate(
+            [("Capture", "capture"), ("Library", "library"), ("Blu-ray", "disc")]
+        ):
+            w = button(title, lambda i=idx: self.switch(i), symbol, "nav")
+            w.setCheckable(True)
+            nav.addWidget(w)
+            self.tabs.append(w)
+        nav.addStretch()
+        self.processor = combo(["This PC"] + (["B70 VM"] if b70.HOST else []))
+        self.processor.setAccessibleName("Recording and restoration processor")
+        self.processor.setFixedWidth(122)
+        self.processor.setToolTip(
+            "B70 VM keeps the NVIDIA GPU free for gaming. Capture uses this PC’s CPU. "
+            "Video restoration and encoding run on the VM over SSH.\n"
+            "This PC uses local acceleration. Pause a restoration to switch."
+        )
+        self.use_vm = bool(b70.HOST) and self.prefs.value("processor", "local") == "b70"
+        self.processor.setCurrentIndex(int(self.use_vm))
+        self.processor.currentIndexChanged.connect(self.change_processor)
+        nav.addWidget(self.processor)
+        self.storage = button("", self.storage_dialog, "storage", "plain")
+        nav.addWidget(self.storage)
+        nav.setContentsMargins(28, 14, 28, 14)
+        header.setLayout(nav)
+        layout.addWidget(header)
+        layout.addWidget(self.stack, 1)
+        self.capture_page()
+        self.library_page()
+        self.disc_page()
+        footer = box(False, 8)
+        footer.setContentsMargins(30, 6, 30, 14)
+        self.status = label("", "hint", True)
+        self.queue_btn = button("Restoration queue", self.show_queue, "library")
+        footer.addLayout(row(self.preview, self.record, (self.status, 1), self.queue_btn))
+        self.progress_panel = QFrame()
+        self.progress_panel.setObjectName("progressPanel")
+        p_layout = box(False, 5, 10)
+        self.progress_title = label("", "subhead")
+        self.progress_percent = label("", "percent")
+        self.progress_percent.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.progress_percent.setMinimumWidth(48)
+        self.pause_btn = button("Pause", self.pause_job, "pause")
+        self.pause_btn.hide()
+        self.cancel = button("Cancel", self.cancel_job, "stop", "plain")
+        p_layout.addLayout(
+            row(
+                (self.progress_title, 1),
+                self.progress_percent,
+                self.pause_btn,
+                self.cancel,
+                gap=10,
+            )
+        )
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("taskProgress")
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setRange(0, 1000)
+        p_layout.addWidget(self.progress_bar)
+        self.progress_detail = label("", "hint", True)
+        p_layout.addWidget(self.progress_detail)
+        self.progress_panel.setLayout(p_layout)
+        self.progress_panel.hide()
+        footer.addWidget(self.progress_panel)
+        layout.addLayout(footer)
+        self.switch(0)
+        self.refresh_devices()
+        self.update_storage()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update_storage)
+        self.timer.start(5000)
+        self.elapsed_timer = QTimer(self)
+        self.elapsed_timer.timeout.connect(self.refresh_progress_detail)
+        self.elapsed_timer.start(1000)
+        self.timer.timeout.connect(self.check_external)
+        self.controls()
+
+    def switch(self, i):
+        self.stack.setCurrentIndex(i)
+        self.preview.setVisible(i == 0)
+        self.record.setVisible(i == 0)
+        for j, b in enumerate(self.tabs):
+            b.setChecked(j == i)
+            b.setIcon(icon(["capture", "library", "disc"][j], CORAL if i == j else GREY))
+        if i:
+            self.refresh_library()
+        if i == 2:
+            self.refresh_writer()
+
+    def page(self):
+        page = QWidget()
+        layout = box(True, 22)
+        layout.setContentsMargins(30, 26, 30, 12)
+        page.setLayout(layout)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        self.stack.addWidget(scroll)
+        return layout
+
+    def capture_page(self):
+        layout = self.page()
+        layout.setContentsMargins(30, 15, 30, 6)
+        left = box(False, 18)
+        monitor, area = panel(0, 0)
+        top = row(glyph("preview"), label("Input monitor", "subhead"), None)
+        top.setContentsMargins(20, 15, 20, 15)
+        self.badge = label("STANDBY", "tag")
+        top.addWidget(self.badge)
+        area.addLayout(top)
+        self.screen = Screen()
+        area.addWidget(self.screen, 1)
+        self.counter = label("00:00:00", "mono")
+        self.meter = Meter()
+        self.db = label("– dB", "hint")
+        self.db.setFixedWidth(52)
+        indicators = row(self.counter, None, glyph("audio"), (self.meter, 1), self.db)
+        indicators.setContentsMargins(22, 16, 15, 16)
+        area.addLayout(indicators)
+        left.addWidget(monitor, 1)
+        self.preview = button("Start preview", self.preview_pressed, "play")
+        self.record = button("Start recording", self.record_pressed, "record", "main")
+        for w in (self.preview, self.record):
+            w.setMinimumSize(155, 45)
+        layout.addLayout(left, 7)
+        right = box(False, 12)
+        self.sources, setup = panel(14, 8)
+        setup.addLayout(
+            row(
+                glyph("options", CORAL, 20),
+                label("Capture setup", "heading"),
+                None,
+                button("", self.refresh_devices, "refresh", "plain"),
+            )
+        )
+        self.video = combo([])
+        self.audio = combo([])
+        self.video.currentTextChanged.connect(self.video_change)
+        self.fmt = combo(eng.FORMATS)
+        self.fmt.setCurrentText(self.prefs.value("format", next(iter(eng.FORMATS))))
+        field(setup, "Video input", self.video)
+        field(setup, "Audio input", self.audio)
+        field(setup, "Capture format", self.fmt)
+        right.addWidget(self.sources)
+        self.settings, tape = panel(14, 8)
+        self.notes_btn = button("Add notes", self.edit_notes, "plus", "plain")
+        tape.addLayout(
+            row(glyph("tape", CORAL, 20), label("Tape details", "heading"), None, self.notes_btn)
+        )
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("Tape name  (optional)")
+        tape.addWidget(self.name)
+        tape.addWidget(divider())
+        self.auto = Switch()
+        self.auto.toggled.connect(self.break_summary)
+        tape.addLayout(row(label("Automatic breaks", "subhead"), None, self.auto))
+        self.explain = label("", "hint", True)
+        self.explain.setMinimumHeight(34)
+        tape.addWidget(self.explain)
+        self.timeout = int(self.prefs.value("timeout", 120))
+        self.quality = self.prefs.value("quality", "Balanced")
+        self.fmt.currentTextChanged.connect(self.size_summary)
+        self.cleanup_settings = {
+            "restoration": self.prefs.value("restoration", eng.RESTORE[0]),
+            "strength": self.prefs.value("strength", "Balanced"),
+            "detail_boost": self.prefs.value("detail_boost", "Balanced"),
+            "upscaler": self.prefs.value("upscaler", eng.UPSCALERS[0]),
+            "auto_levels": self.prefs.value("auto_levels", "yes") == "yes",
+            "hiss": self.prefs.value("hiss", "Gentle"),
+            "edge": int(self.prefs.value("edge", 0)),
+            "correct_aspect": self.prefs.value("aspect", "no") == "yes",
+        }
+        tape.addLayout(row(button("Recording and cleanup", self.options, "options", "plain"), None))
+        self.break_summary()
+        right.addWidget(self.settings)
+        right.addStretch(1)
+        layout.addLayout(right, 4)
+
+    def video_change(self):
+        demo = self.video.currentText() == eng.DEMO
+        self.audio.setEnabled(not demo)
+        self.fmt.setEnabled(not demo)
+        if hasattr(self, "auto"):
+            self.break_summary()
+
+    def refresh_devices(self):
+        try:
+            video, audio = eng.devices()
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.status.setText(f"Unable to list inputs. {exc}")
+            video, audio = [], []
+        for control, items, key in [
+            (self.video, video + [eng.DEMO], "video"),
+            (self.audio, audio, "audio"),
+        ]:
+            current = control.currentText() or self.prefs.value(key, "")
+            control.clear()
+            control.addItems(items)
+            if current in items:
+                control.setCurrentText(current)
+        if video:
+            self.size_summary()
+        else:
+            self.status.setText(
+                "No capture card detected. Connect it and refresh, or try the demo tape."
+            )
+        self.video_change()
+
+    def break_summary(self):
+        if not self.auto.isChecked():
+            msg = "Keep the whole tape in both copies. Stop recording manually."
+        elif self.video.currentText() == eng.DEMO:
+            msg = "Demo plays two scenes with a 4-second break, then stops after 6 seconds of blue."
+        else:
+            end = (
+                f"Stop after {self.timeout // 60} minutes of blue."
+                if self.timeout
+                else "Stop manually."
+            )
+            msg = "Skip blue screens of 3 seconds or more in cleaned clips. " + end
+        self.explain.setText(msg)
+
+    def edit_notes(self):
+        result = details(self, self.name.text(), self.notes)
+        if result:
+            name, self.notes = result
+            self.name.setText(name)
+            self.notes_btn.setText("Edit notes" if self.notes else "Add notes")
+
+    def change_processor(self, index):
+        self.use_vm = index == 1
+        self.prefs.setValue("processor", "b70" if self.use_vm else "local")
+        self.size_summary()
+
+    def size_summary(self):
+        rate = eng.mbps(self.fmt.currentText(), self.quality)
+        backend = "CPU capture  ·  B70 VM cleanup" if self.use_vm else "This PC"
+        self.status.setText(
+            f"{backend}   ·   {self.quality}   ·   About {rate * 0.45 + 0.35:.1f} GB/hour   ·   "
+            f"{self.cleanup_settings['restoration']}   ·   Tape hiss reduction {self.cleanup_settings['hiss'].lower()}"
+        )
+
+    def options(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Recording and cleanup")
+        dlg.setFixedWidth(500)
+        ui = box(False, 14, 24)
+        dlg.setLayout(ui)
+        quality = combo(eng.SIZES)
+        quality.setCurrentText(self.quality)
+        field(ui, "Original recording", quality)
+        estimate = label("", "hint", True)
+
+        def update():
+            rate = eng.mbps(self.fmt.currentText(), quality.currentText())
+            estimate.setText(
+                f"About {rate * 0.45 + 0.35:.1f} GB/hour including FLAC audio. The separate viewing copy uses H.264 and AAC."
+            )
+
+        quality.currentTextChanged.connect(update)
+        update()
+        ui.addWidget(estimate)
+        times = [120, 180, 300, 600, 0]
+        end = combo(["2 minutes", "3 minutes", "5 minutes", "10 minutes", "Never • manual stop"])
+        end.setCurrentIndex(times.index(self.timeout))
+        field(ui, "Stop after continuous blue screen", end)
+        ui.addWidget(divider())
+        settings = restoration_fields(ui, self.cleanup_settings)
+        ui.addLayout(
+            row(None, button("Cancel", dlg.reject), button("Save options", dlg.accept, "check", "main"))
+        )
+        if dlg.exec():
+            self.timeout = times[end.currentIndex()]
+            self.quality = quality.currentText()
+            self.cleanup_settings = settings()
+            self.prefs.setValue("quality", self.quality)
+            for k in ("restoration", "strength", "detail_boost", "upscaler", "hiss", "edge"):
+                self.prefs.setValue(k, self.cleanup_settings[k])
+            self.prefs.setValue("timeout", self.timeout)
+            self.prefs.setValue("auto_levels", "yes" if self.cleanup_settings["auto_levels"] else "no")
+            self.prefs.setValue("aspect", "yes" if self.cleanup_settings["correct_aspect"] else "no")
+            self.break_summary()
+            self.size_summary()
+
+    def update_storage(self):
+        try:
+            parent = next(p for p in [self.root, *self.root.parents] if p.exists())
+            size = shutil.disk_usage(parent).free / 1e9
+            self.storage.setText(f"{size:,.0f} GB free")
+        except (OSError, StopIteration):
+            self.storage.setText("Check storage")
+        self.storage.setToolTip(f"Recording folder\n{self.root}")
+
+    def storage_dialog(self):
+        dest = QFileDialog.getExistingDirectory(
+            self, "Choose recording and library folder", str(self.root)
+        )
+        if dest:
+            self.root = Path(dest)
+            self.prefs.setValue("folder", dest)
+            self.update_storage()
+            self.refresh_library()
+            self.status.setText(f"Recording folder   ·   {dest}")
+
+    def config(self):
+        cfg = eng.Settings(
+            self.video.currentText(),
+            self.audio.currentText(),
+            self.fmt.currentText(),
+            self.name.text().strip(),
+            self.notes,
+            self.auto.isChecked(),
+            self.timeout,
+            quality=self.quality,
+            use_vm=self.use_vm,
+            **self.cleanup_settings,
+        )
+        if cfg.video != eng.DEMO:
+            for key, val in [("video", cfg.video), ("audio", cfg.audio), ("format", cfg.mode)]:
+                self.prefs.setValue(key, val)
+        else:
+            cfg.audio = "Generated tone"
+            cfg.mode = "360p  ·  30 fps"
+            cfg.stop_after = 6
+        return cfg
+
+    def library_page(self):
+        layout = self.page()
+        catalog, ui = panel()
+        ui.addLayout(
+            row(
+                glyph("library", CORAL),
+                label("Tape library", "heading"),
+                None,
+                button("", self.refresh_library, "refresh", "plain"),
+            )
+        )
+        self.list = QListWidget()
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.currentRowChanged.connect(self.select)
+        ui.addWidget(self.list)
+        ui.addWidget(button("Open library folder", self.open_root, "folder"))
+        layout.addWidget(catalog, 4)
+        detail, ui = panel(22, 13)
+        self.title = label("", "heading", True)
+        self.info = label("", "hint", True)
+        self.summary = label("", "", True)
+        self.edit = button("Edit details", self.edit_selected, "edit", "plain")
+        self.delete = button("Delete", self.delete_selected, "trash", "plain")
+        ui.addLayout(row((self.title, 1), self.edit, self.delete))
+        ui.addWidget(self.info)
+        ui.addWidget(self.summary)
+        self.resume_panel = QFrame()
+        self.resume_panel.setObjectName("resumePanel")
+        r_layout = box(True, 12, 14)
+        r_text = box(False, 3)
+        self.resume_title = label("", "subhead")
+        self.resume_info = label("", "hint", True)
+        r_text.addWidget(self.resume_title)
+        r_text.addWidget(self.resume_info)
+        r_layout.addLayout(r_text, 1)
+        self.resume_btn = button("Resume", self.resume_job, "play", "main")
+        self.discard_btn = button("Discard", self.discard_resumable, "trash", "plain")
+        r_layout.addWidget(self.resume_btn)
+        r_layout.addWidget(self.discard_btn)
+        self.resume_panel.setLayout(r_layout)
+        self.resume_panel.hide()
+        ui.addWidget(self.resume_panel)
+        ui.addWidget(divider())
+        ui.addWidget(label("Original recording", "subhead"))
+        self.original = button(
+            "Play original", lambda: open_path(self.selected() / "Original.mkv"), "play"
+        )
+        self.directory = button("Show files", lambda: open_path(self.selected()), "folder")
+        ui.addLayout(row(self.original, self.directory, None))
+        self.regen_clip = button("Regenerate selected", self.regenerate_selected_clip, "refresh")
+        self.regen_clip.setToolTip(
+            "Restore or regenerate all checked clips in one resumable batch from Original.mkv"
+        )
+        self.compare = button("Compare", self.compare_clip, "compare")
+        self.compare.setToolTip("Play the selected clip beside the original and switch audio")
+        ui.addLayout(
+            row(
+                label("Cleaned clips", "subhead"),
+                button("All", lambda: self.set_library_checks(True), style="plain"),
+                button("None", lambda: self.set_library_checks(False), style="plain"),
+                None,
+                self.regen_clip,
+                self.compare,
+                gap=6,
+            )
+        )
+        self.clips = QListWidget()
+        self.clips.itemDoubleClicked.connect(lambda _: self.play_clip())
+        self.clips.itemChanged.connect(self.library_clip_checked)
+        ui.addWidget(self.clips)
+        self.play = button("Play clip", self.play_clip, "play")
+        self.reclean = button("Regenerate all", self.clean_again, "refresh")
+        self.to_disc = button("Create disc", lambda: self.switch(2), "disc", "main")
+        ui.addLayout(row(self.play, self.reclean, None, self.to_disc))
+        layout.addWidget(detail, 7)
+
+    def open_root(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        open_path(self.root)
+
+    def refresh_library(self):
+        current = self.latest or self.selected()
+        prev_disc = self.disc_tape.currentData()
+        self.latest = None
+        self.list.clear()
+        self.tapes = []
+        self.disc_tape.blockSignals(True)
+        self.disc_tape.clear()
+        for p in sorted(self.root.glob("*/tape.json"), reverse=True):
+            try:
+                d = eng.load(p.parent)
+                status_text = d["status"]
+                found = eng.find_resumable_job(p.parent)
+                if p.parent in self.queue:
+                    status_text = "Queue paused" if self.queue.held else "Queued for restoration"
+                elif found:
+                    summary = eng.job_summary(found[1])
+                    tag = "Failed" if summary["state"] == "failed" else "Paused"
+                    status_text = f"{tag} · {summary['percent']:.0%}"
+                elif d.get("cleaned"):
+                    status_text = eng.tape_restoration_summary(d, compact=True)
+                text = d["title"] + "\n" + d["created"][:16].replace("T", " ") + "  ·  " + status_text
+            except (OSError, ValueError, KeyError):
+                continue
+            self.tapes.append(p.parent)
+            self.list.addItem(text)
+            if d.get("cleaned"):
+                self.disc_tape.addItem(f"{d['title']}   ·   {d['created'][:10]}", p.parent)
+        if prev_disc is not None:
+            for i in range(self.disc_tape.count()):
+                if self.disc_tape.itemData(i) == prev_disc:
+                    self.disc_tape.setCurrentIndex(i)
+                    break
+        self.disc_tape.blockSignals(False)
+        self.list.setCurrentRow(self.tapes.index(current) if current in self.tapes else 0)
+        self.select()
+        self.populate_disc_clips()
+
+    def _clip_item(self, d, index, checked):
+        rel = d["cleaned"][index]
+        a, b = d["cleaned_ranges"][index]
+        info = eng.clip_restoration_info(d, rel)
+        badge, tip, kind = eng.clip_status_badge(info)
+        item = QListWidgetItem(
+            f"Clip {index + 1:02}    {eng.timestamp(a)} – {eng.timestamp(b)}    ·    {badge}"
+        )
+        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        item.setData(Qt.UserRole, index)
+        item.setToolTip(f"{tip}\nFile: {rel}")
+        color = {
+            "restored": "#85d9ba",
+            "legacy": "#f0be73",
+            "unrestored": "#a5acb5",
+            "missing": "#a5acb5",
+        }[kind]
+        item.setForeground(QColor(color))
+        return item
+
+    def _checked_set(self, tape, count):
+        saved = self.clip_checks.get(tape)
+        if saved is None:
+            saved = set(range(count))
+            self.clip_checks[tape] = saved
+        else:
+            saved.intersection_update(range(count))
+        return saved
+
+    def _update_disc_button(self, tape, count):
+        if not tape or not count:
+            self.to_disc.setText("Create disc")
+            self.to_disc.setEnabled(False)
+            self.regen_clip.setText("Regenerate selected")
+            self.regen_clip.setEnabled(False)
+            return
+        checked = len(self._checked_set(tape, count))
+        has_orig = (tape / "Original.mkv").is_file()
+        self.to_disc.setEnabled(checked > 0)
+        self.to_disc.setText(f"Create disc ({checked})" if 0 < checked < count else "Create disc")
+        self.regen_clip.setEnabled(has_orig and checked > 0)
+        self.regen_clip.setText(f"Regenerate ({checked})" if checked > 0 else "Regenerate selected")
+
+    def set_library_checks(self, state):
+        p = self.selected()
+        if not p:
+            return
+        self._syncing_clips = True
+        try:
+            for i in range(self.clips.count()):
+                self.clips.item(i).setCheckState(Qt.Checked if state else Qt.Unchecked)
+            self.clip_checks[p] = set(range(self.clips.count())) if state else set()
+        finally:
+            self._syncing_clips = False
+        self._update_disc_button(p, self.clips.count())
+        if self.disc_tape.currentData() == p:
+            self.populate_disc_clips()
+
+    def library_clip_checked(self, item):
+        if self._syncing_clips:
+            return
+        p = self.selected()
+        if not p:
+            return
+        idx = item.data(Qt.UserRole)
+        if idx is None:
+            return
+        chosen = self._checked_set(p, self.clips.count())
+        if item.checkState() == Qt.Checked:
+            chosen.add(int(idx))
+        else:
+            chosen.discard(int(idx))
+        self._update_disc_button(p, self.clips.count())
+        if self.disc_tape.currentData() == p:
+            self.populate_disc_clips()
+
+    def selected(self):
+        idx = self.list.currentRow()
+        if idx >= 0 and idx < len(self.tapes):
+            return self.tapes[idx]
+        return None
+
+    def select(self):
+        p = self.selected()
+        self._syncing_clips = True
+        self.clips.clear()
+        self._syncing_clips = False
+        d = eng.load(p) if p else {}
+        original = p and (p / "Original.mkv").is_file()
+        for w in (self.original, self.reclean):
+            w.setEnabled(bool(original))
+        for w in (self.directory, self.edit, self.delete):
+            w.setEnabled(bool(p))
+        ready = bool(d.get("cleaned"))
+        has_ranges = bool(original and ready and d.get("cleaned_ranges"))
+        if p in self.queue:
+            self.delete.setEnabled(False)
+            self.delete.setToolTip("Remove this tape from the restoration queue before deleting it.")
+        else:
+            self.delete.setToolTip("")
+        self.reclean.setToolTip(
+            "Regenerate restored clips from Original.mkv. Existing files stay in the tape folder."
+        )
+        self.to_disc.setEnabled(ready)
+        self.play.setEnabled(ready)
+        self.compare.setEnabled(has_ranges)
+        self.regen_clip.setEnabled(has_ranges)
+        if not p:
+            self.title.setText("No tapes yet")
+            self.info.setText("Record a tape or run the demo to see your first clips here.")
+            self.summary.clear()
+            self._update_disc_button(None, 0)
+            return
+        self.title.setText(d["title"])
+        size = (p / "Original.mkv").stat().st_size / 1e9 if original else 0
+        rest_summary = eng.tape_restoration_summary(d)
+        self.info.setText(
+            f"{eng.timestamp(d.get('duration', 0))}   ·   {d['mode']}   ·   {size:.2f} GB original\n"
+            f"{d['video']}   ·   {d.get('capture_codec', 'FFV1')}   ·   {rest_summary}"
+        )
+        notes = d["notes"][:250]
+        self.summary.setText("\n".join(d.get("warnings", []) + ([notes] if notes else [])))
+        found = eng.find_resumable_job(p)
+        if found:
+            info = eng.job_summary(found[1])
+            state_label = {
+                "failed": "Restoration stopped",
+                "running": "Interrupted restoration",
+            }.get(info["state"], "Paused restoration")
+            self.resume_title.setText(f"{state_label}  ·  {info['percent']:.0%}")
+            detail = (
+                f"Clip {info['clip_index']} of {info['clip_count']}   ·   "
+                f"{info['restoration']} ({info['strength']})   ·   "
+                f"{info['done_frames']:,} / {info['total_frames']:,} frames saved"
+            )
+            if info["error"]:
+                detail += f"\n{info['error'][:180]}"
+            self.resume_info.setText(detail)
+            self.resume_panel.show()
+        else:
+            self.resume_panel.hide()
+        cleaned = d.get("cleaned") or []
+        ranges = d.get("cleaned_ranges") or []
+        count = min(len(cleaned), len(ranges))
+        checked = self._checked_set(p, count)
+        self._syncing_clips = True
+        try:
+            for i in range(count):
+                self.clips.addItem(self._clip_item(d, i, i in checked))
+        finally:
+            self._syncing_clips = False
+        self.clips.setCurrentRow(0)
+        self._update_disc_button(p, count)
+        if ready:
+            for i in range(self.disc_tape.count()):
+                if self.disc_tape.itemData(i) == p:
+                    self.disc_tape.setCurrentIndex(i)
+                    break
+
+    def play_clip(self):
+        p = self.selected()
+        if p and self.clips.currentRow() >= 0:
+            target = (p / eng.load(p)["cleaned"][self.clips.currentRow()]).resolve()
+            if target.suffix == ".mp4" and target.is_relative_to(p.resolve()):
+                open_path(target)
+
+    def show_comparison(self, pair):
+        dialog = Comparison(self, pair)
+        try:
+            dialog.exec()
+        finally:
+            dialog.shutdown()
+            dialog.deleteLater()
+
+    def compare_clip(self):
+        p = self.selected()
+        index = self.clips.currentRow()
+        if p and index >= 0:
+            try:
+                self.show_comparison(Pair.clip(p, index))
+            except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
+                QMessageBox.warning(self, "Compare recordings", f"Cannot open this clip. {exc}")
+
+    def edit_selected(self):
+        p = self.selected()
+        d = eng.load(p)
+        change = details(self, d["title"], d["notes"])
+        if change:
+            title, notes = change
+            d.update(title=title or d["title"], notes=notes)
+            eng.save(p, d)
+            self.refresh_library()
+
+    def delete_selected(self):
+        if self.mode or self.selected() in self.queue:
+            return
+        p = self.selected()
+        if not p:
+            return
+        try:
+            d = eng.load(p)
+        except (OSError, ValueError):
+            d = {"title": p.name}
+        total_gb = eng.folder_size(p) / 1e9
+        artifacts = eng.cleaned_artifacts(p)
+        cleaned_gb = (
+            sum(eng.folder_size(a) if a.is_dir() else a.stat().st_size for a in artifacts) / 1e9
+        )
+        dlg = QDialog(self)
+        dlg.setFixedWidth(500)
+        dlg.setWindowTitle("Delete tape")
+        ui = box(False, 14, 24)
+        dlg.setLayout(ui)
+        ui.addWidget(label(d.get("title", p.name), "heading", True))
+        ui.addWidget(label(str(p), "hint", True))
+        details_text = f"Entire tape folder: {total_gb:.2f} GB"
+        if artifacts:
+            details_text += f"\nCleaned clips and previews: {cleaned_gb:.2f} GB (Original.mkv is kept)"
+        ui.addWidget(label(details_text, "", True))
+        permanent = QCheckBox("Permanently delete instead of moving to Recycle Bin")
+        ui.addWidget(permanent)
+        clean_btn = button("Delete cleaned clips", lambda: dlg.done(2), "trash")
+        clean_btn.setEnabled(bool(artifacts))
+        ui.addLayout(
+            row(
+                None,
+                button("Cancel", dlg.reject),
+                clean_btn,
+                button("Delete entire tape", lambda: dlg.done(1), "trash"),
+            )
+        )
+        action = dlg.exec()
+        if not action:
+            return
+        try:
+            if action == 2:
+                freed = eng.delete_cleaned(p)
+                self.latest = p
+                self.status.setText(
+                    f"Deleted cleaned clips ({freed / 1e9:.2f} GB freed). Original.mkv kept."
+                )
+            else:
+                eng.delete_tape(self.root, p, permanent=permanent.isChecked())
+                self.status.setText(
+                    f"Deleted {d.get('title', p.name)}"
+                    + (" permanently." if permanent.isChecked() else " (moved to Recycle Bin).")
+                )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Delete tape", str(exc))
+            return
+        self.update_storage()
+        self.refresh_library()
+
+    def regenerate_selected_clip(self):
+        p = self.selected()
+        if not p:
+            return
+        count = self.clips.count()
+        checked = sorted(self._checked_set(p, count))
+        if not checked:
+            return
+        idx = self.clips.currentRow()
+        self.clean_again(clip_index=idx if idx >= 0 else None, clip_indices=checked)
+
+    def clean_again(self, clip_index=None, clip_indices=None):
+        p = self.selected()
+        if not p:
+            return
+        if p in self.queue:
+            self.show_queue()
+            return
+        d = eng.load(p)
+        dlg = QDialog(self)
+        dlg.setFixedWidth(510)
+        dlg.setWindowTitle("Regenerate clips from original")
+        ui = box(False, 15, 24)
+        dlg.setLayout(ui)
+        settings = restoration_fields(ui, {**self.cleanup_settings, **d})
+        ui.addWidget(
+            label(
+                "Gentle reduces steady hiss while protecting quiet sounds. Original.mkv is never modified; old cleaned versions stay in the folder until deleted.",
+                "hint",
+                True,
+            )
+        )
+        ui.addWidget(divider())
+        when = QTimeEdit()
+        when.setDisplayFormat("HH:mm:ss")
+        zero = QTime(0, 0, 0)
+        when.setMaximumTime(zero.addSecs(min(86399, max(0, int(d.get("duration", 0)) - 1))))
+        cleaned_ranges = d.get("cleaned_ranges") or []
+        sel = sorted({int(i) for i in (clip_indices or []) if 0 <= int(i) < len(cleaned_ranges)})
+        if sel:
+            when.setTime(zero.addSecs(int(cleaned_ranges[sel[0]][0])))
+        elif clip_index is not None and 0 <= clip_index < len(cleaned_ranges):
+            when.setTime(zero.addSecs(int(cleaned_ranges[clip_index][0])))
+        elif d.get("clips"):
+            when.setTime(zero.addSecs(int(d["clips"][0][0])))
+        ui.addWidget(label("Preview start", "caption"))
+        ui.addLayout(row((when, 1), button("Preview 10 seconds", lambda: dlg.done(2), "play")))
+        modes = []
+        if len(sel) > 1:
+            names = ", ".join(f"{i + 1:02}" for i in sel[:6]) + (", …" if len(sel) > 6 else "")
+            modes.append(
+                (
+                    f"Selected clips ({len(sel)}): Clip {names}",
+                    ("selected", sel),
+                )
+            )
+        elif len(sel) == 1:
+            a, b = cleaned_ranges[sel[0]]
+            modes.append(
+                (
+                    f"Clip {sel[0] + 1:02} only  ({eng.timestamp(a)} – {eng.timestamp(b)})",
+                    ("clip", sel[0]),
+                )
+            )
+        if clip_index is not None and 0 <= clip_index < len(cleaned_ranges) and [clip_index] != sel:
+            a, b = cleaned_ranges[clip_index]
+            modes.append(
+                (
+                    f"Clip {clip_index + 1:02} only  ({eng.timestamp(a)} – {eng.timestamp(b)})",
+                    ("clip", clip_index),
+                )
+            )
+        has_scenes = bool(d.get("clips")) and d.get("clips") != [[0, d.get("duration")]]
+        if has_scenes:
+            modes.append(("All detected scenes", ("scenes", None)))
+        modes.append(("Full tape (one clip)", ("full", None)))
+        ranges = combo([m[0] for m in modes])
+        ranges.setCurrentIndex(0)
+        ranges.setEnabled(len(modes) > 1)
+        field(ui, "What to regenerate", ranges)
+        ui.addLayout(
+            row(None, button("Cancel", dlg.reject), button("Regenerate", dlg.accept, "refresh", "main"))
+        )
+        action = dlg.exec()
+        if not action:
+            return
+        opts = settings()
+        kind, target_sel = modes[ranges.currentIndex()][1]
+        full = kind == "full"
+        sample = zero.secsTo(when.time()) if action == 2 else None
+        if sample is None and eng.find_resumable_job(p):
+            choice = QMessageBox(self)
+            choice.setWindowTitle("Paused restoration found")
+            choice.setText("This tape already has saved restoration progress.")
+            choice.setInformativeText(
+                "Resume it instead, or discard the saved progress and start over?"
+            )
+            resume_b = choice.addButton("Resume saved", QMessageBox.AcceptRole)
+            fresh_b = choice.addButton("Discard & start over", QMessageBox.DestructiveRole)
+            choice.addButton("Cancel", QMessageBox.RejectRole)
+            choice.exec()
+            if choice.clickedButton() == resume_b:
+                self.resume_job()
+                return
+            if choice.clickedButton() != fresh_b:
+                return
+        self.latest = p
+        self.is_sample = sample is not None
+        self.active_job_folder = None if self.is_sample else p
+        self.start_job(
+            "cleanup",
+            lambda stop, emit: processing.restore(
+                p,
+                stop,
+                emit,
+                full=full,
+                settings=opts,
+                use_vm=self.use_vm,
+                sample=sample,
+                clip_index=target_sel if sample is None and kind == "clip" else None,
+                clip_indices=target_sel if sample is None and kind == "selected" else None,
+                pause=self.pause_event,
+            ),
+        )
+
+    def resume_job(self):
+        if self.mode:
+            return
+        p = self.selected()
+        if not p or not eng.find_resumable_job(p):
+            return
+        if p in self.queue:
+            self.queue.add(p, self.use_vm, first=True)
+            self.queue.hold(False)
+            self.start_next()
+            return
+        self.latest = p
+        self.is_sample = False
+        self.active_job_folder = p
+        self.start_job(
+            "cleanup",
+            lambda stop, emit: processing.restore(
+                p, stop, emit, pause=self.pause_event, resume=True, use_vm=self.use_vm
+            ),
+        )
+
+    def discard_resumable(self):
+        if self.mode:
+            return
+        p = self.selected()
+        if not p:
+            return
+        found = eng.find_resumable_job(p)
+        if not found:
+            return
+        info = eng.job_summary(found[1])
+        reply = QMessageBox.question(
+            self,
+            "Discard saved progress",
+            f"Delete the saved restoration checkpoint ({info['percent']:.0%}, {info['done_frames']:,} frames)?\n"
+            "Original.mkv and any finished clips in the library will not be affected.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        if p in self.queue:
+            self.queue.remove(p)
+            self.controls()
+        eng.discard_job(p, info["job_id"])
+        self.update_storage()
+        self.refresh_library()
+        self.status.setText("Discarded paused restoration progress.")
+
+    def disc_page(self):
+        layout = self.page()
+        setup, ui = panel(22, 12)
+        ui.addLayout(row(glyph("disc", CORAL, 22), label("Create a Blu-ray", "heading"), None))
+        self.disc_tape = combo([])
+        self.kind = combo(
+            [
+                "Archive  ·  Original + cleaned clips",
+                "Blu-ray Video  ·  Restored clips",
+                "Two Blu-ray discs  ·  Originals + Restored",
+            ]
+        )
+        self.capacity = combo(["25 GB", "50 GB", "100 GB  ·  BDXL"])
+        self.dest = QLineEdit()
+        self.dest.setReadOnly(True)
+        self.dest.setPlaceholderText("Choose a folder for the ISO files")
+        field(ui, "Tape", self.disc_tape)
+        field(ui, "Disc type", self.kind)
+        field(ui, "Disc capacity", self.capacity)
+        self.disc_clip_summary = label("", "hint")
+        ui.addLayout(
+            row(
+                label("Clips to include", "caption"),
+                self.disc_clip_summary,
+                None,
+                button("All", lambda: self.set_disc_checks(True), style="plain"),
+                button("None", lambda: self.set_disc_checks(False), style="plain"),
+                gap=6,
+            )
+        )
+        self.disc_clips = QListWidget()
+        self.disc_clips.setObjectName("compactList")
+        self.disc_clips.setMinimumHeight(120)
+        self.disc_clips.setMaximumHeight(156)
+        self.disc_clips.itemChanged.connect(self.disc_clip_checked)
+        ui.addWidget(self.disc_clips)
+        self.menu_button = button("Menu && preview", self.edit_disc_menu, "play")
+        ui.addWidget(self.menu_button)
+        ui.addLayout(row((self.dest, 1), button("Browse", self.browse, "folder")))
+        self.estimate = label("", "hint", True)
+        ui.addWidget(self.estimate)
+        ui.addStretch()
+        self.create = button("Create disc image", self.make_disc, "disc", "main")
+        ui.addWidget(self.create)
+        self.disc_tape.currentIndexChanged.connect(self.populate_disc_clips)
+        for w in [self.kind, self.capacity]:
+            w.currentIndexChanged.connect(self.estimate_disc)
+        layout.addWidget(setup, 6)
+        guide, ui = panel(22, 12)
+        self.check_writer = button("Refresh", self.refresh_writer, "refresh", "plain")
+        ui.addLayout(row(label("Disc burner", "heading"), None, self.check_writer))
+        self.writer_info = label("", "hint", True)
+        self.writer_info.setMinimumHeight(64)
+        ui.addWidget(self.writer_info)
+        ui.addWidget(divider())
+        for title, copy in [
+            (
+                "01   Choose a format",
+                "Archive stores files and checksums. Video discs include Play All and Scene Selection. Both discs in a set share the same menu.",
+            ),
+            (
+                "02   Check your media",
+                "Check M-DISC compatibility for your chosen capacity. Try a rewritable BD-RE in your player first.",
+            ),
+            (
+                "03   Burn and verify",
+                "Open an ISO with Windows Disc Image Burner. Choose your drive, enable verification and confirm the burn. Keep the original files on a separate drive.",
+            ),
+        ]:
+            ui.addWidget(label(title, "subhead"))
+            ui.addWidget(label(copy, "hint", True))
+        ui.addStretch()
+        self.burn_originals = button(
+            "Burn Originals.iso", lambda: self.burn_specific("Originals.iso"), "disc"
+        )
+        self.burn_restored = button(
+            "Burn Restored.iso", lambda: self.burn_specific("Restored.iso"), "disc"
+        )
+        self.burn_originals.hide()
+        self.burn_restored.hide()
+        ui.addLayout(row((self.burn_originals, 1), (self.burn_restored, 1), gap=10))
+        self.burn_button = button("Open ISO in Windows burner", self.choose_iso, "disc")
+        ui.addWidget(self.burn_button)
+        layout.addWidget(guide, 5)
+        self.estimate_disc()
+
+    def refresh_writer(self):
+        if not self.check_writer.isEnabled():
+            return
+        self.check_writer.setEnabled(False)
+        self.burn_button.setEnabled(False)
+        self.writer_info.setText("Checking Windows recording access…")
+        signal = self.events.drive
+        threading.Thread(target=lambda: signal.emit(discs.writer_status()), daemon=True).start()
+
+    def drive_result(self, text):
+        self.writer_info.setText(text)
+        self.burn_button.setEnabled(True)
+        self.check_writer.setEnabled(True)
+
+    def browse(self):
+        path = QFileDialog.getExistingDirectory(self, "Save disc images in", str(self.root))
+        if path:
+            self.dest.setText(path)
+            self.estimate_disc()
+
+    def populate_disc_clips(self):
+        p = self.disc_tape.currentData()
+        self._syncing_clips = True
+        self.disc_clips.clear()
+        if not p:
+            self._syncing_clips = False
+            self.disc_clip_summary.setText("")
+            self.estimate_disc()
+            return
+        try:
+            d = eng.load(p)
+        except (OSError, ValueError):
+            self._syncing_clips = False
+            self.disc_clip_summary.setText("")
+            self.estimate_disc()
+            return
+        cleaned = d.get("cleaned") or []
+        ranges = d.get("cleaned_ranges") or []
+        count = min(len(cleaned), len(ranges))
+        checked = self._checked_set(p, count)
+        try:
+            for i in range(count):
+                self.disc_clips.addItem(self._clip_item(d, i, i in checked))
+        finally:
+            self._syncing_clips = False
+        self.estimate_disc()
+
+    def set_disc_checks(self, state):
+        p = self.disc_tape.currentData()
+        if not p:
+            return
+        self._syncing_clips = True
+        try:
+            for i in range(self.disc_clips.count()):
+                self.disc_clips.item(i).setCheckState(Qt.Checked if state else Qt.Unchecked)
+            self.clip_checks[p] = set(range(self.disc_clips.count())) if state else set()
+        finally:
+            self._syncing_clips = False
+        if self.selected() == p:
+            self.select()
+        self.estimate_disc()
+
+    def disc_clip_checked(self, item):
+        if self._syncing_clips:
+            return
+        p = self.disc_tape.currentData()
+        if not p:
+            return
+        idx = item.data(Qt.UserRole)
+        if idx is None:
+            return
+        chosen = self._checked_set(p, self.disc_clips.count())
+        if item.checkState() == Qt.Checked:
+            chosen.add(int(idx))
+        else:
+            chosen.discard(int(idx))
+        if self.selected() == p:
+            self._syncing_clips = True
+            try:
+                if 0 <= int(idx) < self.clips.count():
+                    self.clips.item(int(idx)).setCheckState(item.checkState())
+            finally:
+                self._syncing_clips = False
+            self._update_disc_button(p, self.clips.count())
+        self.estimate_disc()
+
+    def selected_disc_clips(self):
+        return [
+            int(self.disc_clips.item(i).data(Qt.UserRole))
+            for i in range(self.disc_clips.count())
+            if self.disc_clips.item(i).checkState() == Qt.Checked
+        ]
+
+    def disc_mode(self):
+        return ["archive", "video", "both"][self.kind.currentIndex()]
+
+    def edit_disc_menu(self):
+        from menu_preview import MenuEditor
+
+        tape = self.disc_tape.currentData()
+        chosen = self.selected_disc_clips()
+        if not tape or not chosen:
+            return
+        try:
+            editor = MenuEditor(self, tape, chosen, self.disc_mode() == "both")
+            if editor.exec():
+                self.status.setText(
+                    "Menu saved for this tape. Create a new image to include your changes."
+                )
+            editor.deleteLater()
+        except (OSError, ValueError, KeyError, IndexError) as exc:
+            QMessageBox.warning(self, "Cannot open disc menu", str(exc))
+
+    def estimate_disc(self):
+        mode = self.disc_mode()
+        video = mode in ("video", "both")
+        self.capacity.model().item(2).setEnabled(not video)
+        if video and self.capacity.currentIndex() == 2:
+            self.capacity.setCurrentIndex(0)
+        p = self.disc_tape.currentData()
+        selected = self.selected_disc_clips()
+        self.menu_button.setVisible(video)
+        self.menu_button.setEnabled(bool(p and selected))
+        total = self.disc_clips.count()
+        self.disc_clip_summary.setText(f"{len(selected)} of {total} selected" if total else "")
+        self.create.setText("Create disc images" if mode == "both" else "Create disc image")
+        self.create.setEnabled(bool(p and self.dest.text() and selected))
+        if not p:
+            self.estimate.setText("Finish cleaning a tape in the library to enable disc creation.")
+        elif not selected:
+            self.estimate.setText("Select at least one clip to include on disc.")
+        elif mode == "both":
+            d = eng.load(p)
+            ranges = d.get("cleaned_ranges") or []
+            dur = sum(ranges[i][1] - ranges[i][0] for i in selected if i < len(ranges))
+            self.estimate.setText(
+                f"2 Blu-ray Video images ({eng.timestamp(dur)} each): Originals.iso + Restored.iso. 720p H.264 + AC-3 stereo."
+            )
+        elif mode == "video":
+            d = eng.load(p)
+            ranges = d.get("cleaned_ranges") or []
+            dur = sum(ranges[i][1] - ranges[i][0] for i in selected if i < len(ranges))
+            self.estimate.setText(
+                f"1 Blu-ray Video image ({len(selected)} clip{'s' if len(selected) != 1 else ''}, {eng.timestamp(dur)}). 720p H.264 + AC-3 stereo."
+            )
+        else:
+            try:
+                files = discs.payload(p, selected)
+                n = len(discs.plan(files, self.gb() * discs.GB - discs.RESERVE))
+                size = sum(f.stat().st_size for f in files) / 1e9
+                self.estimate.setText(
+                    f"{size:.2f} GB   ·   {n} archive disc{'s' if n > 1 else ''}   ·   SHA-256 verification"
+                )
+            except (OSError, ValueError) as exc:
+                self.create.setEnabled(False)
+                self.estimate.setText(str(exc))
+
+    def gb(self):
+        return [25, 50, 100][self.capacity.currentIndex()]
+
+    def make_disc(self):
+        p, dest, gb, mode, chosen = (
+            self.disc_tape.currentData(),
+            Path(self.dest.text()),
+            self.gb(),
+            self.disc_mode(),
+            self.selected_disc_clips(),
+        )
+        self.start_job(
+            "disc", lambda stop, emit: discs.build(p, dest, gb, mode, stop, emit, clip_indices=chosen)
+        )
+
+    def burn_specific(self, filename):
+        if not self.result:
+            return
+        iso = self.result / filename
+        try:
+            discs.burn(iso)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Disc burner", str(exc))
+            return
+        self.status.setText(
+            f"Opened {filename} in Windows Disc Image Burner. Enable verification before burning."
+        )
+
+    def choose_iso(self):
+        iso, _ = QFileDialog.getOpenFileName(
+            self, "Choose disc image", str(self.result or self.root), "Disc images (*.iso)"
+        )
+        if iso:
+            try:
+                discs.burn(Path(iso))
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Disc burner", str(exc))
+                return
+            self.status.setText(
+                "Choose the drive in Windows Disc Image Burner and enable verification."
+            )
+
+    def check_external(self):
+        # A pre-upgrade window may still own the B70. Only observe its saved checkpoints.
+        if not self.external:
+            return
+        job = eng.find_resumable_job(self.external)
+        if job and job[1].get("state") == "running":
+            return
+        try:
+            if not job and eng.load(self.external).get("status") != "Ready":
+                return
+        except (OSError, ValueError):
+            return
+        self.external = None
+        if job:
+            self.queue.hold()
+            self.queue_message = "Other restoration stopped. Check the original window before resuming."
+        self.controls()
+        self.start_next()
+
+    def queue_status(self):
+        n = len(self.queue.jobs) - int(self.active_job_folder in self.queue)
+        if self.external:
+            return f"Other window restoring  ·  {n} waiting"
+        if self.yielding:
+            return "Recording priority  ·  Saving progress"
+        if self.queue.held:
+            return f"Queue paused  ·  {n} waiting"
+        if self.input_mode and not self.mode and n:
+            return f"After capture  ·  {n} waiting"
+        return f"Queue  ·  {n} waiting" if n or self.mode == "cleanup" else "Restoration queue"
+
+    def show_queue(self):
+        dlg = QDialog(self)
+        self.queue_dialog = dlg
+        dlg.setWindowTitle("Restoration queue")
+        dlg.resize(650, 460)
+        layout = box(False, 12, 20)
+        dlg.setLayout(layout)
+        layout.addWidget(label("Restoration queue", "heading"))
+        layout.addWidget(
+            label(
+                "New recordings join in order. Recording has priority. Removing a waiting tape keeps its files and saved progress.",
+                "hint",
+                True,
+            )
+        )
+        self.saved_choice = combo([])
+        self.saved_choice.setAccessibleName("Saved originals and paused restorations")
+        self.add_saved = button("Add to queue", self.enqueue_saved, "plus")
+        layout.addLayout(row((self.saved_choice, 1), self.add_saved))
+        self.queue_list = QListWidget()
+        self.queue_list.setSelectionMode(QListWidget.SingleSelection)
+        layout.addWidget(self.queue_list, 1)
+        self.queue_hint = label("", "caption", True)
+        layout.addWidget(self.queue_hint)
+        self.queue_toggle = button("", self.toggle_queue)
+        self.remove_btn = button("Remove from queue", self.remove_waiting, "", "plain")
+        self.queue_list.currentItemChanged.connect(self.queue_selected)
+        layout.addLayout(row(self.queue_toggle, self.remove_btn, None, button("Done", dlg.accept)))
+        self.refresh_queue()
+        dlg.exec()
+        self.queue_dialog = None
+        dlg.deleteLater()
+
+    def queue_selected(self):
+        item = self.queue_list.currentItem()
+        self.remove_btn.setEnabled(bool(item and item.data(Qt.UserRole)))
+
+    def saved_choices(self):
+        current = self.saved_choice.currentData()
+        self.saved_choice.clear()
+        for tape in sorted(self.root.glob("*/tape.json")):
+            path = tape.parent
+            if path in self.queue or path in (self.active_job_folder, self.external):
+                continue
+            if path.is_symlink() or not (path / "Original.mkv").is_file():
+                continue
+            try:
+                data = eng.load(path)
+                job = eng.find_resumable_job(path)
+                if job:
+                    if job[1].get("state") not in ("paused", "failed"):
+                        continue
+                    percent = eng.job_summary(job[1])["percent"]
+                    state = f"Resume at {percent:.0%}"
+                elif data.get("status") == "Original saved" and data.get("clips"):
+                    state = f"Start fresh  ·  {data.get('mode', '').split(' ')[0]}".rstrip(" ·")
+                else:
+                    continue
+                name = data.get("title") or path.name
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+            self.saved_choice.addItem(f"{state}   ·   {name}", path)
+            if path == current:
+                self.saved_choice.setCurrentIndex(self.saved_choice.count() - 1)
+        available = self.saved_choice.count() > 0
+        self.saved_choice.setVisible(available)
+        self.add_saved.setVisible(available)
+
+    def enqueue_saved(self):
+        path = self.saved_choice.currentData()
+        if not path or path in self.queue or path in (self.active_job_folder, self.external):
+            return
+        # Let the user assemble a batch before starting an idle queue.
+        if not self.queue.jobs and not self.mode and not self.external:
+            self.queue.hold()
+        self.queue.add(path, self.use_vm)
+        self.controls()
+        if self.stack.currentIndex() == 1:
+            self.refresh_library()
+
+    def refresh_queue(self):
+        self.queue_btn.setText(self.queue_status())
+        if self.queue_dialog is None:
+            return
+        self.saved_choices()
+        self.queue_list.clear()
+        active = self.active_job_folder or self.external
+        rows = ([(active, None)] if active else []) + [
+            (p, vm) for p, vm in self.queue.jobs if p != active
+        ]
+        for idx, (path, vm) in enumerate(rows):
+            try:
+                name = eng.load(path).get("title") or path.name
+            except (OSError, ValueError):
+                name = path.name
+            state = "Restoring" if path == active else ("B70 VM" if vm else "This PC")
+            item = QListWidgetItem(f"{idx + 1:02}    {name}    ·    {state}")
+            if path != active:
+                item.setData(Qt.UserRole, path)
+            self.queue_list.addItem(item)
+        hint = self.queue_status() if rows else "No tapes waiting."
+        if not rows and self.saved_choice.count():
+            hint = "Add saved tapes in the order you want, then click Resume queue."
+        self.queue_hint.setText(self.queue_message or hint)
+        self.queue_toggle.setText("Resume queue" if self.queue.held else "Pause queue")
+        self.queue_toggle.setEnabled(
+            not self.external
+            and not self.pausing
+            and not self.stopping
+            and bool(rows or self.queue.held)
+        )
+        self.queue_selected()
+
+    def toggle_queue(self):
+        if self.queue.held:
+            self.queue.hold(False)
+            self.queue_message = ""
+            self.start_next()
+        elif self.mode == "cleanup":
+            self.pause_job()
+        else:
+            self.queue.hold()
+        self.controls()
+
+    def remove_waiting(self):
+        item = self.queue_list.currentItem()
+        path = item.data(Qt.UserRole) if item else None
+        if path and path != self.active_job_folder and path in self.queue:
+            self.queue.remove(path)
+            self.queue_message = ""
+            self.controls()
+            if self.stack.currentIndex() == 1:
+                self.refresh_library()
+
+    def start_next(self):
+        if self.mode or self.input_mode or self.queue.held or self.external or self.close_after_pause:
+            return
+        while self.queue.jobs:
+            path, vm = self.queue.jobs[0]
+            try:
+                if path.parent.resolve() != self.root.resolve() or path.is_symlink():
+                    raise ValueError("Queued tape is outside this library.")
+                data = eng.load(path)
+                resume = bool(eng.find_resumable_job(path))
+                if not resume and data.get("status") == "Ready":
+                    self.queue.remove(path)
+                    continue
+                if not (path / "Original.mkv").is_file() or (
+                    not resume and data.get("status") != "Original saved"
+                ):
+                    raise ValueError("Original recording is missing or incomplete.")
+            except (OSError, ValueError) as exc:
+                self.queue.hold()
+                self.queue_message = f"{path.name}  ·  {exc}"
+                self.status.setText(self.queue_message)
+                self.controls()
+                return
+            self.queue_message = ""
+            self.active_job_folder = path
+            self.start_job(
+                "cleanup",
+                lambda stop, emit, path=path, vm=vm, resume=resume: processing.restore(
+                    path, stop, emit, pause=self.pause_event, use_vm=vm, resume=resume
+                ),
+                vm=vm,
+            )
+            return
+        self.controls()
+
+    def preview_pressed(self):
+        if self.input_mode == "preview":
+            self.stop_input()
+        elif not self.input_mode:
+            self.start_capture(False)
+
+    def record_pressed(self):
+        if self.input_mode == "preview":
+            self.pending = True
+            self.stop_input()
+        elif self.input_mode == "capture":
+            self.stop_input()
+        else:
+            self.start_capture(True)
+
+    def stop_input(self):
+        self.input_stopping = True
+        self.input_stop.set()
+        self.controls()
+        self.status.setText(
+            "Finishing recording…" if self.input_mode == "capture" else "Stopping preview…"
+        )
+
+    def start_capture(self, record):
+        if self.input_mode or self.mode == "disc" or self.is_sample:
+            return
+        cfg, root = self.config(), self.root
+        self.input_mode = "capture" if record else "preview"
+        self.input_stop = threading.Event()
+        self.health = processing.CaptureHealth()
+        self.recorded = None
+        self.input_vm = cfg.use_vm
+        self.input_priority = True
+        self.screen.live = True
+        self.screen.update()
+        self.badge.setText("CONNECTING")
+        self.status.setText("Opening input…")
+        self.controls()
+        self.run_worker(
+            lambda stop, emit: capture_worker.capture(cfg, root, record, stop, emit),
+            self.input_stop,
+            self.events.input_update.emit,
+        )
+
+    def start_job(self, mode, work, vm=None):
+        if self.mode or self.input_mode or self.external:
+            return
+        self.mode = mode
+        self.active_vm = self.use_vm if vm is None else vm
+        if mode == "cleanup" and self.active_job_folder:
+            try:
+                name = eng.load(self.active_job_folder).get("title") or self.active_job_folder.name
+            except (OSError, ValueError):
+                name = self.active_job_folder.name
+            self.status.setText(f"Restoring {name}   ·   Capture is available.")
+        elif mode == "disc":
+            self.status.setText("Creating disc images…")
+        self.stopping = False
+        self.pausing = False
+        self.discard_on_cancel = False
+        self.stop = threading.Event()
+        self.pause_event = threading.Event()
+        self.job_started = time.monotonic()
+        self.job_detail = "Starting…"
+        self.job_busy = True
+        self.progress_title.setText(
+            "Preparing restoration…" if mode == "cleanup" else "Preparing disc image…"
+        )
+        self.progress_percent.setText("")
+        self.progress_bar.setRange(0, 0)
+        self.refresh_progress_detail()
+        self.controls()
+        self.run_worker(work, self.stop, self.events.update.emit, background=mode == "cleanup")
+
+    @staticmethod
+    def run_worker(work, stop, emit, background=False):
+        def worker():
+            kernel = ctypes.windll.kernel32
+            kernel.SetThreadExecutionState(0x80000001)
+            if background:
+                kernel.SetThreadPriority(ctypes.c_void_p(-2), -1)  # current thread, below normal
+            try:
+                work(stop, emit)
+            except eng.PausedError as exc:
+                emit("paused", str(exc))
+            except InterruptedError as exc:
+                emit("cancelled", str(exc))
+            except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
+                traceback.print_exc()
+                emit("error", str(exc))
+            else:
+                emit("done", None)
+            finally:
+                kernel.SetThreadExecutionState(0x80000000)
+
+        threading.Thread(target=worker, daemon=False).start()
+
+    def controls(self):
+        record, preview = self.input_mode == "capture", self.input_mode == "preview"
+        processing_now = bool(self.mode)
+        exclusive = self.mode == "disc" or self.is_sample
+        busy = self.stopping or self.pausing
+        idle = not (self.input_mode or processing_now or self.external)
+        for i, tab in enumerate(self.tabs):
+            tab.setEnabled(idle or (i == 0 and not exclusive))
+        self.processor.setEnabled(idle)
+        self.storage.setEnabled(idle and not self.queue.jobs)
+        self.stack.setEnabled(not exclusive)
+        for i in (1, 2):
+            self.stack.widget(i).setEnabled(idle)
+        for w in (self.sources, self.settings):
+            w.setEnabled(not self.input_mode and not exclusive)
+        self.progress_panel.setVisible(processing_now)
+        self.pause_btn.setVisible(self.mode == "cleanup" and not self.is_sample)
+        self.pause_btn.setEnabled(not busy)
+        self.cancel.setEnabled(not busy)
+        self.cancel.setText(
+            "Cancel restoration" if self.mode == "cleanup" and not self.is_sample else "Cancel"
+        )
+        self.preview.setEnabled(not record and not self.input_stopping and not exclusive)
+        self.record.setEnabled(not self.input_stopping and not exclusive)
+        self.preview.setText("Stop preview" if preview else "Start preview")
+        self.preview.setIcon(icon("stop" if preview else "play"))
+        self.record.setText("Stop recording" if record else "Start recording")
+        self.record.setIcon(icon("stop" if record else "record", INK))
+        self.queue_btn.setEnabled(not exclusive)
+        self.refresh_queue()
+
+    def refresh_progress_detail(self):
+        if self.mode not in ("cleanup", "disc"):
+            return
+        elapsed = eng.timestamp(max(0.0, time.monotonic() - self.job_started))
+        parts = [f"Elapsed {elapsed}"]
+        if self.job_detail:
+            parts.append(self.job_detail)
+        self.progress_detail.setText("   ·   ".join(parts))
+
+    def show_progress(self, value):
+        if isinstance(value, dict):
+            title = value.get("title", "Working…")
+            detail = value.get("detail", "")
+            fraction = value.get("fraction")
+            busy = bool(value.get("busy"))
+        else:
+            title, detail, fraction, busy = str(value), "", None, True
+        self.progress_title.setText(title)
+        self.job_detail = detail
+        self.job_busy = busy
+        if fraction is not None:
+            pct = max(0, min(1000, round(float(fraction) * 1000)))
+            self.progress_percent.setText(f"{pct / 10:.0f}%")
+            if busy:
+                self.progress_bar.setRange(0, 0)
+            else:
+                self.progress_bar.setRange(0, 1000)
+                self.progress_bar.setValue(pct)
+        else:
+            self.progress_percent.setText("")
+            self.progress_bar.setRange(0, 0)
+        self.refresh_progress_detail()
+
+    def pause_job(self, for_recording=False):
+        if self.mode != "cleanup" or self.is_sample or self.pausing or self.stopping:
+            return
+        self.yielding = for_recording
+        self.pause_event.set()
+        self.pausing = True
+        self.controls()
+        self.progress_title.setText(
+            "Giving recording priority…" if for_recording else "Pausing… saving safe checkpoint"
+        )
+        self.progress_bar.setRange(0, 0)
+
+    def cancel_job(self):
+        if not self.mode or self.stopping or self.pausing:
+            return
+        if self.mode == "cleanup" and not self.is_sample:
+            token = self.stop
+            choice = QMessageBox(self)
+            choice.setWindowTitle("Stop restoration")
+            choice.setText("Do you want to save your progress so you can resume later?")
+            pause_b = choice.addButton("Pause and save progress", QMessageBox.AcceptRole)
+            discard_b = choice.addButton("Cancel and discard progress", QMessageBox.DestructiveRole)
+            choice.addButton("Keep running", QMessageBox.RejectRole)
+            choice.exec()
+            if not self.mode or token is not self.stop or self.pausing:
+                return
+            if choice.clickedButton() == pause_b:
+                self.pause_job()
+                return
+            if choice.clickedButton() != discard_b:
+                return
+            self.discard_on_cancel = True
+        self.stop.set()
+        self.stopping = True
+        self.controls()
+        self.progress_title.setText(
+            "Cancelling and discarding progress…" if self.discard_on_cancel else "Cancelling…"
+        )
+        self.progress_bar.setRange(0, 0)
+
+    def input_received(self, kind, value):
+        if kind == "priority":
+            self.input_priority = value
+        elif kind == "frame":
+            raw, seconds, peak, status, warn, estimate = value
+            self.screen.picture = QImage(raw, eng.WIDTH, eng.HEIGHT, QImage.Format_RGB888).copy()
+            self.screen.update()
+            self.counter.setText(eng.timestamp(seconds))
+            self.meter.level = peak
+            self.meter.update()
+            self.db.setText(f"{peak:.0f} dB" if peak > -95 else "– dB")
+            self.badge.setText(status.upper())
+            recording = self.input_mode == "capture"
+            self.badge.setStyleSheet(
+                "color:#ff8d78;background:#482e2b" if recording else "color:#85d9ba;background:#253933"
+            )
+            if not self.input_stopping:
+                pressure = self.health.pressure(seconds, warn) or not self.input_priority
+                if recording and pressure and self.mode == "cleanup":
+                    self.pause_job(for_recording=True)
+                if not recording:
+                    msg = "Preview only. Start recording before pressing Play on the VCR."
+                elif warn:
+                    msg = "Input timing warning. Check the recording for dropped frames."
+                elif not self.input_priority:
+                    msg = "Windows priority unavailable. Background restoration will wait."
+                elif self.yielding or (self.queue.jobs and not self.mode and not self.queue.held):
+                    msg = "Recording has priority. Restoration will resume after capture."
+                elif pressure:
+                    msg = "Capture is falling behind. Check the input format and system load."
+                else:
+                    msg = (
+                        estimate or "Recording has priority. This tape will join the restoration queue."
+                    )
+                self.status.setText(msg)
+        elif kind == "saved":
+            self.recorded = value
+        else:
+            mode, self.input_mode = self.input_mode, ""
+            self.input_stopping = False
+            self.screen.live = False
+            self.screen.picture = None
+            self.screen.update()
+            self.counter.setText("00:00:00")
+            self.meter.level = -100
+            self.meter.update()
+            self.db.setText("– dB")
+            self.badge.setText("STANDBY")
+            self.badge.setStyleSheet("")
+            self.controls()
+            if kind == "error":
+                self.pending = None
+                self.status.setText("Input stopped. Check saved files in the library.")
+                QMessageBox.warning(self, "Tapehouse capture", value)
+            elif mode == "capture" and self.recorded:
+                self.name.clear()
+                self.notes = ""
+                self.notes_btn.setText("Add notes")
+                self.queue.add(self.recorded, self.input_vm)
+                self.status.setText("Original saved. Added to the restoration queue.")
+            elif self.pending:
+                self.pending = None
+                self.start_capture(True)
+                return
+            else:
+                self.status.setText("Preview stopped.")
+            self.start_next()
+            self.controls()
+
+    def event_received(self, kind, value):
+        if kind == "progress":
+            if not self.pausing and not self.stopping:
+                self.show_progress(value)
+            return
+        if kind == "destination":
+            self.result = value
+            return
+        if kind == "sample":
+            self.pending_sample = value
+            return
+        mode, self.mode = self.mode, ""
+        job_folder, self.active_job_folder = self.active_job_folder, None
+        was_discard, self.discard_on_cancel = self.discard_on_cancel, False
+        yielded, self.yielding = self.yielding, False
+        self.stopping = self.pausing = self.is_sample = False
+        if job_folder:
+            if kind == "done" or was_discard:
+                self.queue.remove(job_folder)
+                if was_discard and kind != "done":
+                    eng.discard_job(job_folder)
+                    self.update_storage()
+            elif kind == "paused":
+                self.queue.add(job_folder, self.active_vm, first=True)
+                if not yielded:
+                    self.queue.hold()
+            elif kind == "error":
+                self.queue_message = str(value)
+                if self.queue.jobs:
+                    self.queue.hold()
+            self.latest = job_folder
+        self.controls()
+        if kind == "error":
+            self.close_after_pause = False
+            message = "Task stopped. Check the library for saved files and checkpoints."
+            if not self.input_mode:
+                QMessageBox.warning(self, "Tapehouse", str(value))
+        elif kind == "paused":
+            message = "Progress saved. Resume from the queue or library."
+        elif kind == "cancelled":
+            message = (
+                "Restoration cancelled and temporary progress discarded." if was_discard else value
+            )
+        elif mode == "cleanup":
+            message = (
+                "Preview ready. Your saved clips are unchanged."
+                if self.pending_sample
+                else "Cleanup complete. Your original is unchanged."
+            )
+        elif mode == "disc":
+            two = bool(
+                self.result
+                and (self.result / "Originals.iso").is_file()
+                and (self.result / "Restored.iso").is_file()
+            )
+            self.burn_originals.setVisible(two)
+            self.burn_restored.setVisible(two)
+            message = (
+                f"Both Blu-ray images ready (Originals.iso + Restored.iso)   ·   {self.result}"
+                if two
+                else f"Disc images ready   ·   {self.result}"
+            )
+            open_path(self.result)
+        else:
+            message = ""
+        if self.close_after_pause:
+            self.close_after_pause = False
+            QTimer.singleShot(0, self.close)
+            return
+        if not self.input_mode:
+            self.status.setText(message)
+            self.start_next()
+            if mode == "cleanup" and not self.mode and not self.name.text() and not self.notes:
+                self.switch(1)
+        if self.pending_sample is not None:
+            path, start, duration = self.pending_sample
+            self.pending_sample = None
+            try:
+                self.show_comparison(
+                    Pair(path.parent / "Original.mkv", path, start, duration, "Restoration preview")
+                )
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                QMessageBox.warning(self, "Compare recordings", str(exc))
+
+    def closeEvent(self, event):
+        if self.input_mode:
+            event.ignore()
+            if self.input_mode == "preview":
+                self.pending = None
+                self.stop_input()
+            else:
+                self.status.setText("Stop recording and wait for the original to save before closing.")
+        elif self.mode == "cleanup" and not self.is_sample:
+            event.ignore()
+            if self.pausing or self.stopping:
+                self.status.setText("Saving checkpoint before closing…")
+                return
+            token = self.stop
+            choice = QMessageBox(self)
+            choice.setWindowTitle("Restoration in progress")
+            choice.setText("Pause restoration and save your progress before closing?")
+            choice.setInformativeText(
+                "You can resume from the exact checkpoint next time you open Tapehouse."
+            )
+            pause_b = choice.addButton("Pause & close", QMessageBox.AcceptRole)
+            choice.addButton("Keep running", QMessageBox.RejectRole)
+            choice.exec()
+            if choice.clickedButton() == pause_b and token is self.stop and self.mode == "cleanup":
+                self.close_after_pause = True
+                self.pause_job()
+        elif self.mode:
+            event.ignore()
+            self.status.setText("Stop or cancel the current task before closing Tapehouse.")
+        else:
+            event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(
+        (BASE / "theme.qss").read_text().replace("arrow.svg", (BASE / "arrow.svg").as_posix())
+    )
+    # Only one queue owner. An older, pre-queue release may still be restoring a tape.
+    lock = QLockFile(str(Path.home() / ".tapehouse-queue.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        QMessageBox.information(
+            None, "Tapehouse", "The restoration queue is already open in another window."
+        )
+        return
+    older = ctypes.windll.user32.FindWindowW(None, "Tapehouse  ·  VHS Recorder")
+    window = Window()
+    if older:
+        for path in window.root.glob("*/tape.json"):
+            job = eng.find_resumable_job(path.parent)
+            if job and job[1].get("state") == "running":
+                window.external = path.parent
+                window.controls()
+                break
+    window.show()
+    QTimer.singleShot(0, window.start_next)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

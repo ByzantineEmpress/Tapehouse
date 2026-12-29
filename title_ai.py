@@ -1,0 +1,168 @@
+"""Local scene analysis over Tapehouse's existing, host-verified SSH connection."""
+
+import base64
+import io
+import json
+import math
+import struct
+import subprocess as sp
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import b70
+import engine
+from title_worker import CHUNK, SAMPLE_RATE
+
+REMOTE = b70.REMOTE + "/titles"
+
+
+def worker_command():
+    return (
+        f"cd {REMOTE}; and exec env HF_HUB_OFFLINE=1 "
+        f"TAPEHOUSE_VISION_PORT={b70.vision_port()} nice -n 10 env/bin/python -u title_worker.py"
+    )
+
+
+def install():
+    host = b70.require_host()
+    # The speech model is downloaded once, before any media is processed.
+    model = "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120"
+    cmd = (
+        f"umask 077; mkdir -p {REMOTE}/speech; and cd {REMOTE}; or exit 1; "
+        "test -x env/bin/python; or uv venv --python 3.12 env; or exit 1; "
+        "uv pip install --python env/bin/python faster-whisper==1.2.1; or exit 1; "
+        "for item in config.json tokenizer.json vocabulary.txt model.bin; "
+        "test -s speech/$item; and continue; "
+        f'curl -fsSL --retry 2 "{model}/$item" -o speech/$item.part; '
+        "and mv speech/$item.part speech/$item; or exit 1; end"
+    )
+    sp.run(["ssh", "-T", *b70.SSH, host, cmd], check=True, creationflags=engine.HIDDEN)
+    sp.run(
+        ["scp", *b70.SSH, "title_worker.py", f"{host}:{REMOTE}/title_worker.py"],
+        cwd=Path(__file__).resolve().parent,
+        creationflags=engine.HIDDEN,
+        check=True,
+    )
+
+
+@contextmanager
+def child(command, stop, *, remote=False):
+    # Only ever terminate this job's own subprocess, including when SSH is waiting on the model.
+    with sp.Popen(
+        command,
+        stdin=sp.PIPE if remote else sp.DEVNULL,
+        stdout=sp.PIPE,
+        stderr=sp.DEVNULL,
+        creationflags=engine.HIDDEN,
+    ) as process:
+        done = threading.Event()
+        deadline = time.monotonic() + 7200
+
+        def monitor():
+            while not done.wait(0.2):
+                if stop.is_set() or time.monotonic() >= deadline:
+                    process.kill()
+                    break
+
+        guard = threading.Thread(target=monitor, daemon=True)
+        guard.start()
+        try:
+            yield process
+        finally:
+            done.set()
+            guard.join()
+            if process.poll() is None:
+                process.kill()
+
+
+def packet(process, data):
+    process.stdin.write(struct.pack("<I", len(data)))
+    process.stdin.write(data)
+    process.stdin.flush()
+    raw = process.stdout.readline(16384)
+    if not raw:
+        raise ValueError("Cannot reach the B70 title worker. Check the VM connection and installation.")
+    message = json.loads(raw)
+    if "error" in message:
+        raise ValueError(message["error"])
+    return message
+
+
+def samples(track, stop):
+    seconds = float(track.count / track.rate)
+    count = min(track.count, max(5, min(16, math.ceil(seconds / 100))))
+    pictures = []
+    for i in range(count):
+        if stop.is_set():
+            raise InterruptedError
+        frame = min(track.count - 1, int((i + 0.5) * track.count / count))
+        image = track.read(frame).resize((448, 252))
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=82)
+        pictures.append(
+            [round(float(frame / track.rate), 2), base64.b64encode(buf.getvalue()).decode("ascii")]
+        )
+    return pictures
+
+
+def analyze(track, context, stop, progress):
+    if stop.is_set():
+        raise InterruptedError
+    progress("Connecting to the B70…")
+    try:
+        with child(["ssh", "-T", *b70.SSH, b70.require_host(), worker_command()], stop, remote=True) as remote:
+            status = remote.stdout.readline(16384)
+            if not status:
+                raise ValueError("B70 worker unavailable. Check the VM and title worker installation.")
+            hello = json.loads(status)
+            if not hello.get("ready"):
+                raise ValueError(hello.get("error", "Could not start B70 title analysis."))
+            progress("Sampling pictures across the scene…")
+            header = {"context": context[:800], "pictures": samples(track, stop)}
+            packet(remote, json.dumps(header).encode())
+            command = engine.FF + [
+                "-v",
+                "error",
+                "-nostdin",
+                "-threads",
+                "1",
+                "-i",
+                str(track.path),
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-f",
+                "s16le",
+                "pipe:1",
+            ]
+            with child(command, stop) as decoder:
+                elapsed = 0
+                while audio := decoder.stdout.read(CHUNK):
+                    if stop.is_set():
+                        raise InterruptedError
+                    elapsed += len(audio) / (2 * SAMPLE_RATE)
+                    progress(f"Transcribing through {engine.timestamp(elapsed)}…")
+                    packet(remote, audio)
+                if decoder.wait() or not elapsed:
+                    raise ValueError("Cannot decode this scene’s audio. Check the restored clip.")
+            progress("Comparing pictures and speech…")
+            return packet(remote, b"")["result"]
+    except (OSError, ValueError, KeyError, sp.SubprocessError) as exc:
+        if stop.is_set():
+            raise InterruptedError from exc
+        if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError):
+            raise
+        raise ValueError("Scene analysis was interrupted. Check the B70 connection and retry.") from exc
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] == ["install"]:
+        install()

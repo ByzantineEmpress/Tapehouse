@@ -1,0 +1,54 @@
+* { font-family: "Segoe UI"; font-size: 14px; color: #f0f0f0; }
+QMainWindow, QDialog, QWidget#root, QScrollArea, QScrollArea > QWidget > QWidget { background: #141619; }
+QLabel { background: transparent; }
+QFrame#header { background: #191b1f; border-bottom: 1px solid #303239; }
+QFrame#panel { background: #202328; border: 1px solid #35383d; border-radius: 14px; }
+QFrame#divider { background: #34373c; }
+QLabel#brand { font-size: 22px; font-weight: 700; letter-spacing: -0.5px; }
+QLabel#heading { font-size: 19px; font-weight: 650; }
+QLabel#subhead { font-size: 15px; font-weight: 600; }
+QLabel#caption { font-size: 13px; font-weight: 500; color: #bbc0c6; }
+QLabel#hint { font-size: 13px; color: #a5acb5; }
+QLabel#mono { font-family: "Consolas"; font-size: 22px; color: #ecebe9; }
+QLabel#tag { color:#c0c4ca; font-size:11px; font-weight:700; letter-spacing:1px; background:#32363c; padding:5px 10px; border-radius:6px; }
+QPushButton { font-weight:600; background:#30343b; border:1px solid #42464d; padding:9px 15px; border-radius:8px; }
+QPushButton:hover { background:#40444c; }
+QPushButton:pressed { background:#26292f; }
+QPushButton#main { background:#ff755e; border-color:#ff755e; color:#191717; }
+QPushButton#main:hover { background:#ff8e78; }
+QPushButton#main:pressed { background:#ed644e; }
+QPushButton#plain, QPushButton#nav { background:transparent; color:#bfc3c9; border:none; padding:8px; }
+QPushButton#nav { font-size:14px; padding:10px 16px; }
+QPushButton#nav:checked { background:#343034; color:#ff8a74; }
+QPushButton#plain:hover, QPushButton#nav:hover { background:#303339; color:#fff; }
+QPushButton:disabled, QPushButton#main:disabled, QPushButton#plain:disabled { color:#818892; background:#2a2c30; border-color:#36383d; }
+QPushButton:focus, QComboBox:focus, QLineEdit:focus, QTextEdit:focus { border:1px solid #e68a79; }
+QComboBox, QLineEdit, QTextEdit, QListWidget { background:#181a1e; border:1px solid #3a3e45; border-radius:7px; padding:8px 10px; selection-background-color:#704039; }
+QComboBox { padding-right:23px; }
+QComboBox::drop-down { border:0; width:30px; }
+QComboBox::down-arrow { image:url(arrow.svg); width:14px; height:14px; }
+QComboBox QAbstractItemView { background:#292c32; padding:5px; selection-background-color:#55413f; }
+QListWidget::item { padding:9px 12px; border-radius:5px; }
+QListWidget#compactList::item { padding:6px 10px; border-radius:4px; }
+QListWidget::item:selected { background:#483330; color:#ffb5a6; }
+QListWidget::indicator { width:14px; height:14px; border:1px solid #606670; border-radius:3px; background:#181a1e; }
+QListWidget::indicator:checked { background:#ff755e; border-color:#ff755e; }
+QCheckBox { spacing: 9px; }
+QToolTip { background:#353940; color:white; border:0; padding:5px; }
+QScrollArea { border:none; }
+QTimeEdit { background:#181a1e; border:1px solid #3a3e45; border-radius:7px; padding:8px 10px; }
+QPushButton#track:checked { background:#48312f; border:1px solid #e57663; color:#ff9987; }
+QSlider:horizontal { min-height:24px; margin:0 8px; }
+QSlider::groove:horizontal { height:5px; border-radius:2px; background:#41454c; }
+QSlider::sub-page:horizontal { background:#ff755e; border-radius:2px; }
+QSlider::handle:horizontal { background:#fff4ef; width:15px; margin:-5px 0; border-radius:7px; }
+QSlider::handle:horizontal:hover { background:#ff9987; }
+QTableWidget#titles { background:#181a1e; border:1px solid #35383d; border-radius:6px; gridline-color:#34373c; selection-background-color:#483330; }
+QTableWidget#titles QHeaderView::section { background:#25292e; padding:8px; border:none; font-weight:600; }
+QTableWidget#titles QLineEdit { margin:3px 5px; padding:6px; }
+QTableWidget#titles QCheckBox { padding-left:21px; }
+QFrame#progressPanel { background:#202328; border:1px solid #35383d; border-radius:12px; }
+QProgressBar#taskProgress { background:#2d3138; border:none; border-radius:5px; min-height:10px; max-height:10px; }
+QProgressBar#taskProgress::chunk { background:#ff755e; border-radius:5px; }
+QLabel#percent { font-family:"Consolas"; font-size:15px; font-weight:700; color:#ff8a74; }
+QFrame#resumePanel { background:#2a2527; border:1px solid #6b433d; border-radius:10px; }

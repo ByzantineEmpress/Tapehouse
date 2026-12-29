@@ -1,0 +1,317 @@
+"""Tapehouse B70 worker. SSH carries control messages, YUV frames and verified H.264 segments."""
+
+import contextlib
+import hashlib
+import json
+import re
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import engine
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_FILE = ROOT / "tapehouse.local.json"
+REMOTE = ".local/share/tapehouse"
+
+
+def local_config():
+    """Read optional machine-specific settings without requiring them on the VM."""
+    if not CONFIG_FILE.exists():
+        return {}
+    settings = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    if not isinstance(settings, dict):
+        raise TypeError(f"{CONFIG_FILE.name} must contain a JSON object.")
+    return settings
+
+
+CONFIG = local_config()
+HOST = CONFIG.get("b70_host", "")
+VISION_PORT = CONFIG.get("vision_port", 8080)
+
+
+def require_host():
+    if not HOST:
+        raise RuntimeError(
+            "B70 VM is not configured. Copy tapehouse.local.example.json to "
+            "tapehouse.local.json and set b70_host."
+        )
+    if not isinstance(HOST, str) or not re.fullmatch(
+        r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*", HOST
+    ):
+        raise ValueError("b70_host must be an SSH host or user@host without spaces or options.")
+    return HOST
+
+
+def vision_port():
+    if (
+        isinstance(VISION_PORT, bool)
+        or not isinstance(VISION_PORT, int)
+        or not 1 <= VISION_PORT <= 65535
+    ):
+        raise ValueError("vision_port must be a number from 1 to 65535.")
+    return VISION_PORT
+
+
+SSH = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "ConnectTimeout=8",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=3",
+]
+FILES = ("b70.py", "engine.py", "restoration.py")
+
+
+def version():
+    code = hashlib.sha256()
+    for name in FILES:
+        code.update((ROOT / name).read_bytes())
+    return code.hexdigest()
+
+
+def install():
+    """Install in the VM user's home directory without changing system packages."""
+    host = require_host()
+    sp.run(
+        [
+            "ssh",
+            *SSH,
+            host,
+            (
+                f"umask 077; mkdir -p {REMOTE}/tools; and cd {REMOTE}; "
+                "and uv venv --allow-existing --python 3.12 venv; "
+                "and uv pip install --python venv/bin/python --no-cache "
+                "openvino==2026.5.1 numpy==2.5.5 scipy==1.18.1 opencv-python-headless==5.1.0.95"
+            ),
+        ],
+        check=True,
+    )
+    for subdir, files in [("tools/", list((ROOT / "tools").glob("*-fp16.onnx"))), ("", FILES)]:
+        sp.run(["scp", *SSH, *files, f"{host}:{REMOTE}/{subdir}"], cwd=ROOT, check=True)
+
+
+def send(stream, obj):
+    stream.write(json.dumps(obj, allow_nan=False).encode("ascii") + b"\n")
+    stream.flush()
+
+
+def receive(stream):
+    line = stream.readline(4 * 1024 * 1024)
+    if not line.endswith(b"\n"):
+        raise EOFError("B70 connection closed before the job finished.")
+    return json.loads(line)
+
+
+def accept_segment(stream, msg, work_dir, state, save_state, params):
+    from restoration import probe_video_packets
+
+    start = state["completed_frames"]
+    count, size = msg["frames"], msg["bytes"]
+    shifts = msg["shifts"]
+    if not (
+        msg["start"] == start
+        and 0 < count <= min(params["chunk_frames"], params["total"] - start)
+        and 0 < size <= 128 * 1024 * 1024
+        and len(shifts) == 2
+        and all(isinstance(x, int) for x in shifts)
+    ):
+        raise RuntimeError("Unexpected B70 checkpoint. Previous progress is safe.")
+    name = f"seg-{len(state['segments']):04}.mp4"
+    tmp = work_dir / (name + ".tmp")
+    try:
+        with tmp.open("wb") as dest:
+            while size:
+                chunk = stream.read(min(size, 256 * 1024))
+                if not chunk:
+                    raise EOFError("B70 disconnected during a segment.")
+                dest.write(chunk)
+                size -= len(chunk)
+        if probe_video_packets(tmp) != count:
+            raise RuntimeError("B70 segment failed verification. Resume to retry.")
+        tmp.replace(work_dir / name)
+    finally:
+        tmp.unlink(missing_ok=True)
+    state["segments"].append({"file": name, "start_frame": start, "frames": count})
+    state.update(completed_frames=start + count, chroma_shifts=shifts)
+    save_state()
+
+
+def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, params):
+    from restoration import check
+
+    check(stop)
+    emit({"title": "Connecting to B70 VM…", "detail": "Waiting for the Intel GPU", "busy": True})
+    cmd = ["ssh", "-T", *SSH, require_host(), f"cd {REMOTE}; and exec venv/bin/python -u b70.py worker"]
+    size = params["rw"] * params["rh"] * 3 // 2
+    with (
+        tempfile.TemporaryFile() as log,
+        sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=log, creationflags=engine.HIDDEN) as proc,
+    ):
+        finished = threading.Event()
+        last = time.monotonic()
+
+        def guard():
+            while not finished.wait(0.5):
+                if stop.is_set() or time.monotonic() - last > 180:
+                    proc.kill()
+                    return
+
+        watcher = threading.Thread(target=guard, daemon=True)
+        watcher.start()
+        try:
+            send(
+                proc.stdin,
+                {
+                    "version": version(),
+                    "params": params,
+                    "state": {
+                        k: state[k]
+                        for k in ("segments", "completed_frames", "chroma_shifts")
+                        if k in state
+                    },
+                },
+            )
+            with open_frames() as src:
+                while True:
+                    msg = receive(proc.stdout)
+                    last = time.monotonic()
+                    check(stop)
+                    kind = msg["type"]
+                    if kind == "frame":
+                        raw = src.read(size)
+                        code = b"P" if pause is not None and pause.is_set() else b"F"
+                        proc.stdin.write(code + raw if len(raw) == size else b"E")
+                        proc.stdin.flush()
+                    elif kind == "progress":
+                        event = msg["event"]
+                        emit({**event, "title": "B70 VM  ·  " + event["title"]})
+                    elif kind == "segment":
+                        accept_segment(proc.stdout, msg, work_dir, state, save_state, params)
+                    elif kind == "paused":
+                        raise engine.PausedError("Restoration paused. Progress saved safely.")
+                    elif kind == "done":
+                        if proc.wait(timeout=15):
+                            raise EOFError("B70 worker did not exit cleanly.")
+                        return
+                    elif kind == "error":
+                        raise RuntimeError("B70 VM · " + msg["message"])
+                    else:
+                        raise RuntimeError("Unexpected B70 VM response.")
+        except (EOFError, BrokenPipeError, ConnectionError) as exc:
+            check(stop)
+            log.seek(0)
+            reason = log.read().decode(errors="replace")[-600:].strip()
+            raise RuntimeError(
+                f"B70 VM unavailable. {reason or exc}\nCheck the VM and resume or select This PC."
+            ) from exc
+        finally:
+            finished.set()
+            watcher.join()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+class IntelNetwork:
+    def __init__(self, core, path, shape):
+        model = core.read_model(str(path))
+        model.reshape(list(shape))
+        self.net = core.compile_model(model, "GPU")
+
+    def run(self, _outputs, inputs):
+        return [self.net(inputs["input"])[0]]
+
+
+def worker():
+    import openvino as ov
+
+    from restoration import render_video
+
+    source, out = sys.stdin.buffer, sys.stdout.buffer
+    request = receive(source)
+    if request["version"] != version():
+        raise RuntimeError("Worker version differs. Run .venv\\Scripts\\python.exe b70.py install.")
+    core = ov.Core()
+    if "GPU" not in core.available_devices or "B70" not in core.get_property("GPU", "FULL_DEVICE_NAME"):
+        raise RuntimeError("OpenVINO cannot access the Intel Arc Pro B70.")
+    pause = threading.Event()
+    state = request["state"]
+    state.setdefault("chroma_shifts", [0, 0])
+    # The frame reader can request input while the processing thread sends progress.
+    output_lock = threading.Lock()
+
+    class Frames:
+        def read(self, size):
+            with output_lock:
+                send(out, {"type": "frame"})
+            code = source.read(1)
+            if code == b"E":
+                return b""
+            if code == b"P":
+                pause.set()
+            raw = source.read(size)
+            if code not in (b"P", b"F") or len(raw) != size:
+                raise EOFError("Incomplete input frame.")
+            return raw
+
+    def emit(event):
+        with output_lock:
+            send(out, {"type": "progress", "event": event})
+
+    with tempfile.TemporaryDirectory(prefix="tapehouse-", dir="/dev/shm") as tmp:
+        work = Path(tmp)
+
+        def commit():
+            seg = state["segments"][-1]
+            path = work / seg["file"]
+            send(
+                out,
+                {
+                    "type": "segment",
+                    "bytes": path.stat().st_size,
+                    "start": seg["start_frame"],
+                    "frames": seg["frames"],
+                    "shifts": state["chroma_shifts"],
+                },
+            )
+            out.write(path.read_bytes())
+            out.flush()
+            path.unlink()
+
+        render_video(
+            lambda: contextlib.nullcontext(Frames()),
+            work,
+            state,
+            commit,
+            threading.Event(),
+            pause,
+            emit,
+            {},
+            compile_net=lambda path, shape: IntelNetwork(core, path, shape),
+            **request["params"],
+        )
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["install"]:
+        install()
+    elif sys.argv[1:] == ["worker"]:
+        try:
+            worker()
+        except engine.PausedError:
+            send(sys.stdout.buffer, {"type": "paused"})
+        except Exception as error:  # noqa: BLE001 - send worker failures back to the UI
+            send(sys.stdout.buffer, {"type": "error", "message": str(error)[:1200]})
+        else:
+            send(sys.stdout.buffer, {"type": "done"})
+    else:
+        raise SystemExit("Use b70.py install to deploy the B70 worker.")
