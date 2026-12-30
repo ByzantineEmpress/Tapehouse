@@ -4,8 +4,8 @@ import unittest
 from fractions import Fraction
 from unittest.mock import Mock, patch
 
-from PIL import Image
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QDialog
 
 import title_ai
@@ -16,7 +16,8 @@ from title_dialog import TitleDialog
 class TitleTests(unittest.TestCase):
     def test_sampling_long_scene(self):
         track = Mock(count=108000, rate=Fraction(50))
-        track.read.return_value = Image.new("RGB", (64, 36), "red")
+        track.read.return_value = QImage(64, 36, QImage.Format_RGB888)
+        track.read.return_value.fill("red")
         samples = title_ai.samples(track, threading.Event())
         self.assertEqual(len(samples), 16)
         self.assertLess(samples[0][0], 100)

@@ -149,7 +149,7 @@ Use this option to move picture restoration to another Linux machine or VM. The 
 
 ## Local setup and tests
 
-Built with Python, PySide6, pywin32, FFmpeg, Pillow and [bdmvkit](https://github.com/kajisho5/bdmvkit). Video images use HDMV navigation and UDF 2.50.
+Built with Python, PySide6, pywin32, FFmpeg and [bdmvkit](https://github.com/kajisho5/bdmvkit). Video images use HDMV navigation and UDF 2.50.
 
 To rebuild after moving the project, install Python and FFmpeg with DirectShow on PATH and run **python setup_local.py** from this directory. Recreate the isolated environment if its interpreter location changed. Machine settings in `tapehouse.local.json` and recordings stay outside Git.
 

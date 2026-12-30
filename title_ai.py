@@ -1,7 +1,5 @@
 """Local scene analysis over Tapehouse's existing, host-verified SSH connection."""
 
-import base64
-import io
 import json
 import math
 import struct
@@ -12,8 +10,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from PySide6.QtCore import Qt
+
 import b70
 import engine
+from disc_menu import jpeg_data
 from title_worker import CHUNK, SAMPLE_RATE
 
 REMOTE = b70.REMOTE + "/titles"
@@ -99,12 +100,8 @@ def samples(track, stop):
         if stop.is_set():
             raise InterruptedError
         frame = min(track.count - 1, int((i + 0.5) * track.count / count))
-        image = track.read(frame).resize((448, 252))
-        buf = io.BytesIO()
-        image.save(buf, format="JPEG", quality=82)
-        pictures.append(
-            [round(float(frame / track.rate), 2), base64.b64encode(buf.getvalue()).decode("ascii")]
-        )
+        image = track.read(frame).scaled(448, 252, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        pictures.append([round(float(frame / track.rate), 2), jpeg_data(image, 82)])
     return pictures
 
 
@@ -125,11 +122,17 @@ def analyze(track, context, stop, progress, *, local_port=None, model=""):
                 if not json.loads(helper.stdout.readline(16384)).get("ready"):
                     raise ValueError("Unable to start the local title helper.")
                 progress("Sampling pictures across the scene…")
-                header = {"context": context[:800], "pictures": samples(track, stop), "model": model}
+                header = {
+                    "context": context[:800],
+                    "pictures": samples(track, stop),
+                    "model": model,
+                }
                 progress("Reviewing pictures on this PC…")
                 return packet(helper, json.dumps(header).encode())["result"]
         with child(
-            ["ssh", "-T", *b70.SSH, b70.require_host(), worker_command()], stop, remote=True
+            ["ssh", "-T", *b70.SSH, b70.require_host(), worker_command()],
+            stop,
+            remote=True,
         ) as remote:
             status = remote.stdout.readline(16384)
             if not status:

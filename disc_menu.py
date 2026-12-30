@@ -1,17 +1,25 @@
 """One set of menu artwork, links and remote controls for preview and HDMV."""
 
 import base64
-import io
 import json
 import math
-import os
 import subprocess as sp
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PySide6.QtCore import QBuffer, QIODevice, QRect, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QImage,
+    QImageReader,
+    QLinearGradient,
+    QPainter,
+    QPen,
+)
 
 import engine
 
@@ -39,13 +47,43 @@ def read_settings(folder):
     return cfg
 
 
+def pixel_bytes(image):
+    # RGB video frames and RGBA highlights have no row padding at our output sizes.
+    return bytes(image.constBits())
+
+
+def jpeg_data(image, quality):
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    if not image.save(buf, "JPEG", quality):
+        raise ValueError("Cannot encode the scene image.")
+    return bytes(buf.data().toBase64()).decode("ascii")
+
+
+def cover_image(image):
+    if image.isNull():
+        raise ValueError("Cannot read the menu photo.")
+    w, h = SIZE
+    # Crop before enlarging so a panorama cannot require a huge intermediate image.
+    scale = min(image.width() / w, image.height() / h)
+    rect = QRect(0, 0, max(1, round(w * scale)), max(1, round(h * scale)))
+    rect.moveCenter(image.rect().center())
+    return (
+        image.copy(rect)
+        .scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        .convertToFormat(QImage.Format_RGB32)
+    )
+
+
 def photo_data(path):
-    # A portable, metadata-free copy. Never follow an image path from an imported tape.
-    with Image.open(path) as image:
-        image = ImageOps.fit(ImageOps.exif_transpose(image).convert("RGB"), SIZE)
-        buf = io.BytesIO()
-        image.save(buf, format="JPEG", quality=95)
-        return base64.b64encode(buf.getvalue()).decode("ascii")
+    # Copy just the pixels so saved menus carry no source path or photo metadata.
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    image = cover_image(reader.read())
+    clean = QImage(*SIZE, QImage.Format_RGB32)
+    with QPainter(clean) as painter:
+        painter.drawImage(0, 0, image)
+    return jpeg_data(clean, 95)
 
 
 def clip_key(data, index):
@@ -153,7 +191,7 @@ def read_still(path, seek):
     ]
     p = sp.run(cmd, capture_output=True, creationflags=engine.HIDDEN, timeout=20, check=False)
     if not p.returncode and len(p.stdout) == 640 * 360 * 3:
-        return Image.frombytes("RGB", (640, 360), p.stdout)
+        return QImage(p.stdout, 640, 360, 640 * 3, QImage.Format_RGB888).copy()
     raise ValueError(f"Could not read a menu thumbnail from {path.name}.")
 
 
@@ -181,7 +219,7 @@ class Button:
 @dataclass
 class Page:
     id: str
-    background: Image.Image
+    background: QImage
     buttons: list
     accent: str
 
@@ -212,54 +250,69 @@ class Page:
 
     def highlight(self, button, active=False):
         _, _, w, h = button.rect
-        image = Image.new("RGBA", (w, h))
-        draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle(
-            (0, 0, w - 1, h - 1), 14, outline="white" if active else self.accent, width=5
-        )
+        image = QImage(w, h, QImage.Format_RGBA8888)
+        image.fill(Qt.transparent)
+        with QPainter(image) as painter:
+            painter.setPen(QPen(QColor("white" if active else self.accent), 5))
+            painter.drawRoundedRect(2, 2, w - 5, h - 5, 12, 12)
         return image
 
     def preview(self, current):
         image = self.background.copy()
         button = next(b for b in self.buttons if b.id == current)
-        mark = self.highlight(button)
-        image.paste(mark, button.rect[:2], mark)
+        with QPainter(image) as painter:
+            painter.drawImage(*button.rect[:2], self.highlight(button))
         return image
 
 
 @lru_cache(maxsize=48)
 def font(size, face="segoeui"):
-    return ImageFont.truetype(
-        str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / (face + ".ttf")), size
-    )
+    result = QFont("Georgia" if face == "georgia" else "Segoe UI")
+    result.setBold(face == "segoeuib")
+    result.setPixelSize(size)
+    return result
 
 
 def fit(text, face, width):
-    text = " ".join(text.split())
-    if face.getlength(text) <= width:
-        return text
-    while text and face.getlength(text + "…") > width:
-        text = text[:-1]
-    return text.rstrip() + "…"
+    return QFontMetricsF(face).elidedText(" ".join(text.split()), Qt.ElideRight, width)
+
+
+def label(draw, xy, text, font, fill, anchor="lm"):
+    x, y = xy
+    draw.setFont(font)
+    draw.setPen(QColor(fill))
+    align = {"lm": Qt.AlignLeft, "mm": Qt.AlignHCenter, "rm": Qt.AlignRight}[anchor]
+    rect = QRect(0, 0, SIZE[0], 120)
+    rect.moveTop(round(y) - rect.height() // 2)
+    rect.moveLeft(round(x) - {"lm": 0, "mm": rect.width() // 2, "rm": rect.width()}[anchor])
+    draw.drawText(rect, align | Qt.AlignVCenter, text)
+
+
+def panel_rect(draw, x, y, w, h, radius, color):
+    draw.setPen(Qt.NoPen)
+    draw.setBrush(QColor(color))
+    draw.drawRoundedRect(x, y, w, h, radius, radius)
 
 
 def cover_title(draw, title, color):
     words = " ".join(title.split()).split()
     for size in (78, 68, 58, 50, 44):
         face = font(size, "georgia")
+        metrics = QFontMetricsF(face)
         lines = [""]
         for word in words:
             trial = (lines[-1] + " " + word).strip()
-            if lines[-1] and face.getlength(trial) > 630:
+            if lines[-1] and metrics.horizontalAdvance(trial) > 630:
                 lines.append(word)
             else:
                 lines[-1] = trial
-        if len(lines) <= 3 and all(face.getlength(line) <= 630 for line in lines):
+        if len(lines) <= 3 and all(metrics.horizontalAdvance(line) <= 630 for line in lines):
             break
     if len(lines) > 3:
         lines = lines[:2] + [" ".join(lines[2:])]
     for k, line in enumerate(lines):
-        draw.text(
+        label(
+            draw,
             (85, 275 + (k - (len(lines) - 1) / 2) * (size + 12)),
             fit(line, face, 630),
             font=face,
@@ -276,37 +329,65 @@ def render_pages(data, cfg, indices, thumbs, durations):
         raise ValueError("Select clips before previewing the disc menu.")
     photo = cfg.get("photo")
     if photo:
-        with Image.open(io.BytesIO(base64.b64decode(photo, validate=True))) as source:
-            cover = ImageOps.fit(source.convert("RGB"), SIZE)
+        cover = cover_image(QImage.fromData(base64.b64decode(photo, validate=True), "JPEG"))
     else:
-        cover = ImageOps.fit(thumbs[0], SIZE)
-    gradient = Image.linear_gradient("L").rotate(90).resize(SIZE)
-    mask = gradient.point(lambda v: min(255, max(28, 340 - v * 1.55)))
-    home = Image.composite(Image.new("RGB", SIZE, bg), cover, mask)
-    draw = ImageDraw.Draw(home)
-    draw.line((88, 106, 150, 106), fill=accent, width=4)
-    draw.text(
-        (167, 105), "F A M I L Y    A R C H I V E", fill=accent, font=font(19, "segoeuib"), anchor="lm"
-    )
+        cover = cover_image(thumbs[0])
+    home = cover.copy()
+    gradient = QLinearGradient(0, 0, SIZE[0], 0)
+    for pos, alpha in [(0, 255), (0.215, 255), (0.79, 28), (1, 28)]:
+        color = QColor(bg)
+        color.setAlpha(alpha)
+        gradient.setColorAt(pos, color)
+    draw = QPainter(home)
+    draw.setRenderHint(QPainter.Antialiasing)
+    draw.fillRect(home.rect(), gradient)
+    draw.fillRect(88, 104, 63, 4, QColor(accent))
+    label(draw, (167, 105), "F A M I L Y    A R C H I V E", font(19, "segoeuib"), accent)
     cover_title(draw, title, ink)
     summary = f"{n} scene{'s' if n != 1 else ''}     /     {engine.timestamp(sum(durations))}"
-    draw.text((89, 425), summary, fill=dim, font=font(25), anchor="lm")
+    label(draw, (89, 425), summary, fill=dim, font=font(25), anchor="lm")
 
     def control(x, y, width, text, key, action):
         buttons.append(Button(key, (x, y, width, 66), action))
-        draw.rounded_rectangle((x + 4, y + 4, x + width - 5, y + 61), 10, fill=panel)
-        draw.text((x + width / 2, y + 31), text, font=font(24, "segoeuib"), fill=ink, anchor="mm")
+        panel_rect(draw, x + 4, y + 4, width - 8, 58, 10, panel)
+        label(
+            draw,
+            (x + width / 2, y + 31),
+            text,
+            font=font(24, "segoeuib"),
+            fill=ink,
+            anchor="mm",
+        )
 
     buttons = []
     control(84, 506, 196, "Play All", "all", "title:film")
     control(300, 506, 264, "Scene Selection", "scenes", "menu:page1")
+    draw.end()
     pages = [Page("home", home, buttons, accent)]
     count = (n + PER_PAGE - 1) // PER_PAGE
     for page in range(count):
-        image = Image.blend(cover, Image.new("RGB", SIZE, bg), 0.91)
-        draw = ImageDraw.Draw(image)
-        draw.text((76, 69), "Scene Selection", font=font(38, "georgia"), fill=ink, anchor="lm")
-        draw.text((1204, 70), fit(title, font(23), 660), font=font(23), fill=dim, anchor="rm")
+        image = cover.copy()
+        draw = QPainter(image)
+        draw.setRenderHint(QPainter.Antialiasing)
+        tint = QColor(bg)
+        tint.setAlphaF(0.91)
+        draw.fillRect(image.rect(), tint)
+        label(
+            draw,
+            (76, 69),
+            "Scene Selection",
+            font=font(38, "georgia"),
+            fill=ink,
+            anchor="lm",
+        )
+        label(
+            draw,
+            (1204, 70),
+            fit(title, font(23), 660),
+            font=font(23),
+            fill=dim,
+            anchor="rm",
+        )
         buttons = []
         for k in range(PER_PAGE):
             pos = page * PER_PAGE + k
@@ -315,20 +396,43 @@ def render_pages(data, cfg, indices, thumbs, durations):
             x, y = 73 + 385 * (k % 3), 115 + 241 * (k // 3)
             w, h = 362, 225
             buttons.append(Button(f"clip{pos + 1}", (x, y, w, h), f"playlist:scene{pos + 1}"))
-            draw.rounded_rectangle((x + 4, y + 4, x + w - 5, y + h - 5), 10, fill=panel)
-            thumb = ImageOps.pad(thumbs[pos], (338, 139), color=bg)
-            image.paste(thumb, (x + 12, y + 12))
-            draw.rounded_rectangle((x + 21, y + 21, x + 77, y + 56), 6, fill=bg)
-            draw.text(
-                (x + 49, y + 37), f"{pos + 1:02}", font=font(20, "segoeuib"), fill=ink, anchor="mm"
+            panel_rect(draw, x + 4, y + 4, w - 8, h - 8, 10, panel)
+            thumb = thumbs[pos].scaled(338, 139, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            draw.fillRect(x + 12, y + 12, 338, 139, QColor(bg))
+            draw.drawImage(
+                x + 12 + (338 - thumb.width()) // 2,
+                y + 12 + (139 - thumb.height()) // 2,
+                thumb,
+            )
+            panel_rect(draw, x + 21, y + 21, 57, 36, 6, bg)
+            label(
+                draw,
+                (x + 49, y + 37),
+                f"{pos + 1:02}",
+                font=font(20, "segoeuib"),
+                fill=ink,
+                anchor="mm",
             )
             name, date = caption(data, cfg, indices[pos])
             face = font(23, "segoeuib")
-            draw.text((x + 17, y + 170), fit(name, face, 328), font=face, fill=ink, anchor="lm")
-            draw.text(
-                (x + 17, y + 200), fit(date, font(18), 215), font=font(18), fill=accent, anchor="lm"
+            label(
+                draw,
+                (x + 17, y + 170),
+                fit(name, face, 328),
+                font=face,
+                fill=ink,
+                anchor="lm",
             )
-            draw.text(
+            label(
+                draw,
+                (x + 17, y + 200),
+                fit(date, font(18), 215),
+                font=font(18),
+                fill=accent,
+                anchor="lm",
+            )
+            label(
+                draw,
                 (x + w - 17, y + 200),
                 engine.timestamp(durations[pos]),
                 font=font(18),
@@ -339,8 +443,16 @@ def render_pages(data, cfg, indices, thumbs, durations):
         if page:
             control(695, 605, 174, "Previous", "prev", f"menu:page{page}")
         if count > 1:
-            draw.text((960, 636), f"{page + 1} / {count}", font=font(23), fill=dim, anchor="mm")
+            label(
+                draw,
+                (960, 636),
+                f"{page + 1} / {count}",
+                font=font(23),
+                fill=dim,
+                anchor="mm",
+            )
         if page + 1 < count:
             control(1051, 605, 154, "Next", "next", f"menu:page{page + 2}")
+        draw.end()
         pages.append(Page(f"page{page + 1}", image, buttons, accent))
     return pages

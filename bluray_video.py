@@ -80,8 +80,8 @@ def encode_page(d, page, target, links, rate, stop):
         igs.Button(
             b.id,
             *b.rect,
-            page.highlight(b).tobytes(),
-            page.highlight(b, True).tobytes(),
+            disc_menu.pixel_bytes(page.highlight(b)),
+            disc_menu.pixel_bytes(page.highlight(b, True)),
             commands=links.button(action),
             nav=page.moves[b.id],
         )
@@ -90,7 +90,8 @@ def encode_page(d, page, target, links, rate, stop):
     (d / "page.sup").write_bytes(
         igs.ig_stream(buttons, formats.FORMATS_720[rate][1], size=disc_menu.SIZE)
     )
-    page.background.save(d / "page.png")
+    if not page.background.save(str(d / "page.png")):
+        raise OSError("Cannot save the menu background.")
     fps = f"{rate[0]}/{rate[1]}"
     engine.run(
         engine.FF

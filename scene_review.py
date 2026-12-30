@@ -4,7 +4,7 @@ import subprocess
 from collections import OrderedDict
 
 from PySide6.QtCore import QObject, QRect, Qt, QThreadPool, Signal
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QWidget
 
 import engine
@@ -12,10 +12,6 @@ import engine
 
 def timecode(ms):
     return f"{engine.timestamp(ms // 1000)}.{ms % 1000:03}"
-
-
-def picture(image):
-    return QImage(image.tobytes(), *image.size, QImage.Format_RGB888).copy()
 
 
 class Still(QWidget):
@@ -26,7 +22,7 @@ class Still(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
 
     def display(self, image):
-        self.image = picture(image) if image is not None else None
+        self.image = image
         self.update()
 
     def paintEvent(self, event):
@@ -64,7 +60,7 @@ class Filmstrip(QWidget):
         self.update()
 
     def add(self, number, image):
-        self.images[number] = picture(image).scaled(
+        self.images[number] = image.scaled(
             192, 108, Qt.KeepAspectRatio, Qt.SmoothTransformation
         )
         self.update()

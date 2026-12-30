@@ -4,7 +4,6 @@ import hashlib
 import shutil
 import subprocess as sp
 import sys
-import urllib.request
 import venv
 from pathlib import Path
 
@@ -14,9 +13,7 @@ BIN = ENV / "Scripts"
 TOOLS = ROOT / "tools"
 MODEL_URL = "https://github.com/AmusementClub/vs-mlrt/releases/download/model-20211209/dpir_v3.7z"
 MODEL_SHA = "36efca77d215e8281140c94f22e0d461d2db368ebe0919ccde652bc10160e1f9"
-DETAIL_URL = (
-    "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx"
-)
+DETAIL_URL = "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx"
 DETAIL_SHA = "1940a93ee08283a0a7286183186357b1688fe9fa8ede74604b424586aaddf112"
 EXTRA_UPSCALERS = [
     (
@@ -46,6 +43,28 @@ EXTRA_UPSCALERS = [
 ]
 
 
+def download_model(url, destination):
+    """Only fetch the pinned model sources, including HTTPS-only redirects."""
+    if url not in {MODEL_URL, DETAIL_URL, *(item[1] for item in EXTRA_UPSCALERS)}:
+        raise ValueError("Unknown model source.")
+    sp.check_call(
+        [
+            "curl.exe",
+            "--disable",
+            "--fail",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--remove-on-error",
+            "--output",
+            str(destination),
+            url,
+        ]
+    )
+
+
 def prepare_model():
     """Convert only the DRUNet convolution weights and tensor types to half precision."""
     import numpy as np
@@ -57,7 +76,7 @@ def prepare_model():
         if not seven.is_file():
             raise RuntimeError("Install 7-Zip to extract the local AI model.")
         archive = TOOLS / "dpir_v3.7z"
-        urllib.request.urlretrieve(MODEL_URL, archive)
+        download_model(MODEL_URL, archive)
         if (
             hashlib.sha256(archive.read_bytes()).hexdigest()
             != "010d267c9f6321d2aa4b88d9c99c01db12c215ef708a50385beb8e49cce38445"
@@ -87,7 +106,7 @@ def prepare_detail_model():
     raw = TOOLS / "realesr-general-x4v3.onnx"
     if not raw.exists():
         tmp = raw.with_suffix(".download")
-        urllib.request.urlretrieve(DETAIL_URL, tmp)
+        download_model(DETAIL_URL, tmp)
         tmp.replace(raw)
     if hashlib.sha256(raw.read_bytes()).hexdigest() != DETAIL_SHA:
         raw.unlink()
@@ -111,7 +130,7 @@ def prepare_upscalers(only=None):
         if target.exists():
             continue
         tmp = TOOLS / (out_name + ".download")
-        urllib.request.urlretrieve(url, tmp)
+        download_model(url, tmp)
         if hashlib.sha256(tmp.read_bytes()).hexdigest() != sha:
             tmp.unlink(missing_ok=True)
             raise RuntimeError(f"Unexpected checksum for {out_name}.")
@@ -158,7 +177,14 @@ def setup():
     if not (BIN / "python.exe").exists():
         venv.create(ENV, with_pip=True)
     sp.check_call(
-        [str(BIN / "python.exe"), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")]
+        [
+            str(BIN / "python.exe"),
+            "-m",
+            "pip",
+            "install",
+            "-r",
+            str(ROOT / "requirements.txt"),
+        ]
     )
     TOOLS.mkdir(exist_ok=True)
     sp.check_call([str(BIN / "python.exe"), __file__, "shortcut"])
@@ -171,7 +197,16 @@ def install_ai():
         shutil.which("7z") or Path("C:/Program Files/7-Zip/7z.exe").is_file()
     ):
         raise RuntimeError("Install 7-Zip, then try again. Fast restoration works without it.")
-    sp.check_call([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements-ai.txt")])
+    sp.check_call(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-r",
+            str(ROOT / "requirements-ai.txt"),
+        ]
+    )
     if not (TOOLS / "drunet-fp16.onnx").is_file():
         print("Preparing the DRUNet denoiser…", flush=True)
         prepare_model()

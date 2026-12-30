@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRect, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QImage, QPainter, QPixmap
+from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -27,7 +27,7 @@ import disc_menu as menu
 import discs
 import engine
 from comparison import Timeline
-from scene_review import Filmstrip, FrameLoader, Still, picture, timecode
+from scene_review import Filmstrip, FrameLoader, Still, timecode
 
 
 def label(text, style):
@@ -66,7 +66,7 @@ class Canvas(QWidget):
     def display(self, page, current):
         self.page = page
         picture = page.preview(current)
-        self.frame = QImage(picture.tobytes(), *picture.size, QImage.Format_RGB888).copy()
+        self.frame = picture
         self.update()
 
     def bounds(self):
@@ -384,7 +384,7 @@ class MenuEditor(QDialog):
             self.auto.setEnabled(False)
             return
         self.mini.setPixmap(
-            QPixmap.fromImage(picture(self.thumbs[pos])).scaled(
+            QPixmap.fromImage(self.thumbs[pos]).scaled(
                 self.mini.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
             )
         )

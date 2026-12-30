@@ -4,13 +4,24 @@ import threading
 import unittest
 from pathlib import Path
 
-from PIL import Image
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QApplication
 
 import disc_menu as menu
 import engine
 
 
+def solid(width, height, color):
+    image = QImage(width, height, QImage.Format_RGB888)
+    image.fill(color)
+    return image
+
+
 class MenuTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
     def test_frame_selection_matches_linear_decode(self):
         with tempfile.TemporaryDirectory() as tmp:
             for rate in ("50", "60000/1001"):
@@ -64,7 +75,8 @@ class MenuTests(unittest.TestCase):
                     size = 640 * 360 * 3
                     for i, n in enumerate(numbers):
                         self.assertTrue(
-                            track.read(n).tobytes() == decoded[i * size : (i + 1) * size], n
+                            menu.pixel_bytes(track.read(n)) == decoded[i * size : (i + 1) * size],
+                            n,
                         )
                     data = {"cleaned_ranges": [[0, 1], [6, 7], [8, 9]]}
                     cfg = {
@@ -76,15 +88,18 @@ class MenuTests(unittest.TestCase):
                     _, thumbs = menu.thumbnails(
                         [path, path], [1, 1], threading.Event(), data, cfg, [0, 2]
                     )
-                    self.assertTrue(thumbs[0].tobytes() == decoded[:size])
-                    self.assertTrue(thumbs[1].tobytes() == decoded[-size:])
+                    self.assertTrue(menu.pixel_bytes(thumbs[0]) == decoded[:size])
+                    self.assertTrue(menu.pixel_bytes(thumbs[1]) == decoded[-size:])
 
     def test_navigation(self):
         # Non-contiguous selection, three pages with a partial last page.
         indices = [n * 2 for n in range(13)]
-        data = {"title": "A family story", "cleaned_ranges": [[i, i + 1] for i in range(25)]}
+        data = {
+            "title": "A family story",
+            "cleaned_ranges": [[i, i + 1] for i in range(25)],
+        }
         cfg = {"theme": "Midnight", "clips": {}}
-        image = Image.new("RGB", (320, 180), "#ffad71")
+        image = solid(320, 180, "#ffad71")
         pages = menu.render_pages(data, cfg, indices, [image] * 13, [1] * 13)
         self.assertEqual([p.id for p in pages], ["home", "page1", "page2", "page3"])
         for p in pages:
@@ -96,6 +111,12 @@ class MenuTests(unittest.TestCase):
                     seen.add(key)
                     pending.extend(p.moves[key].values())
             self.assertEqual(seen, {b.id for b in p.buttons})
+        home = pages[0]
+        mark = home.highlight(home.buttons[0])
+        self.assertEqual(mark.format(), QImage.Format_RGBA8888)
+        self.assertEqual(len(menu.pixel_bytes(mark)), 196 * 66 * 4)
+        self.assertEqual(mark.pixelColor(98, 33).alpha(), 0)
+        self.assertEqual(mark.pixelColor(98, 2).name(), home.accent.lower())
         self.assertEqual(pages[0].moves["all"]["right"], "scenes")
         self.assertEqual(pages[1].buttons[-1].action, "menu:page2")
         self.assertEqual(pages[2].buttons[-2].action, "menu:page1")
@@ -109,19 +130,22 @@ class MenuTests(unittest.TestCase):
             folder = Path(tmp)
             data = {"title": "Tape 1", "cleaned_ranges": [[0, 3.5], [6, 10]]}
             original = folder / "background.png"
-            Image.new("RGB", (450, 700), "yellow").save(original)
+            solid(450, 700, "yellow").save(str(original))
             cfg = menu.read_settings(folder)
             cfg.update(title="Our trip", theme="Plum", photo=menu.photo_data(original))
-            cfg["clips"][menu.clip_key(data, 1)] = {"title": "Arrival", "date": "July 1998"}
+            cfg["clips"][menu.clip_key(data, 1)] = {
+                "title": "Arrival",
+                "date": "July 1998",
+            }
             engine.save_json(folder / menu.SETTINGS, cfg)
             original.unlink()
             cfg = menu.read_settings(folder)
             self.assertEqual(menu.caption(data, cfg, 1), ("Arrival", "July 1998"))
             self.assertEqual(menu.heading(data, cfg), "Our trip")
-            frames = [Image.new("RGB", (640, 360), "navy")]
+            frames = [solid(640, 360, "navy")]
             home, scenes = menu.render_pages(data, cfg, [1], frames, [4])
-            self.assertGreater(home.background.getpixel((1200, 120))[0], 150)
+            self.assertGreater(home.background.pixelColor(1200, 120).red(), 150)
             self.assertEqual(scenes.moves["clip1"]["down"], "back")
-            self.assertNotEqual(home.preview("all").tobytes(), home.preview("scenes").tobytes())
+            self.assertNotEqual(home.preview("all"), home.preview("scenes"))
             data["cleaned_ranges"][1] = [15, 16]
             self.assertEqual(menu.caption(data, cfg, 1), ("Clip 02", ""))

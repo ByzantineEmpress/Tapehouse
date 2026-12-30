@@ -8,8 +8,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PIL import Image
 from PySide6.QtCore import QSettings
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
 import app
@@ -169,7 +169,8 @@ class HardwareTests(unittest.TestCase):
                 self.wfile.write(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
 
         track = Mock(count=20, rate=Fraction(25))
-        track.read.return_value = Image.new("RGB", (64, 36), "blue")
+        track.read.return_value = QImage(64, 36, QImage.Format_RGB888)
+        track.read.return_value.fill("blue")
         with HTTPServer(("127.0.0.1", 0), Vision) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
