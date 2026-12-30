@@ -8,7 +8,10 @@ QLabel#brand { font-size: 22px; font-weight: 700; letter-spacing: -0.5px; }
 QLabel#heading { font-size: 19px; font-weight: 650; }
 QLabel#subhead { font-size: 15px; font-weight: 600; }
 QLabel#caption { font-size: 13px; font-weight: 500; color: #bbc0c6; }
+QLabel#caption:disabled { color: #6c747e; }
 QLabel#hint { font-size: 13px; color: #a5acb5; }
+QFrame#optionGuide { background: #1a1d22; border: 1px solid #30343b; border-radius: 8px; }
+QLabel#lockNotice { font-size: 13px; color: #f2b494; }
 QLabel#mono { font-family: "Consolas"; font-size: 22px; color: #ecebe9; }
 QLabel#tag { color:#c0c4ca; font-size:11px; font-weight:700; letter-spacing:1px; background:#32363c; padding:5px 10px; border-radius:6px; }
 QPushButton { font-weight:600; background:#30343b; border:1px solid #42464d; padding:9px 15px; border-radius:8px; }
@@ -24,16 +27,19 @@ QPushButton#plain:hover, QPushButton#nav:hover { background:#303339; color:#fff;
 QPushButton:disabled, QPushButton#main:disabled, QPushButton#plain:disabled { color:#818892; background:#2a2c30; border-color:#36383d; }
 QPushButton:focus, QComboBox:focus, QLineEdit:focus, QTextEdit:focus { border:1px solid #e68a79; }
 QComboBox, QLineEdit, QTextEdit, QListWidget { background:#181a1e; border:1px solid #3a3e45; border-radius:7px; padding:8px 10px; selection-background-color:#704039; }
-QComboBox { padding-right:23px; }
-QComboBox::drop-down { border:0; width:30px; }
+QComboBox { padding: 8px 28px 8px 10px; }
+QComboBox:disabled, QLineEdit:disabled, QTextEdit:disabled { color:#6c747e; background:#15171a; border-color:#2b2e34; }
+QComboBox::drop-down { border:0; width:26px; }
 QComboBox::down-arrow { image:url(arrow.svg); width:14px; height:14px; }
 QComboBox QAbstractItemView { background:#292c32; padding:5px; selection-background-color:#55413f; }
+QComboBox QAbstractItemView::item:disabled { color:#6c747e; }
 QListWidget::item { padding:9px 12px; border-radius:5px; }
 QListWidget#compactList::item { padding:6px 10px; border-radius:4px; }
 QListWidget::item:selected { background:#483330; color:#ffb5a6; }
 QListWidget::indicator { width:14px; height:14px; border:1px solid #606670; border-radius:3px; background:#181a1e; }
 QListWidget::indicator:checked { background:#ff755e; border-color:#ff755e; }
 QCheckBox { spacing: 9px; }
+QCheckBox:disabled { color:#6c747e; }
 QToolTip { background:#353940; color:white; border:0; padding:5px; }
 QScrollArea { border:none; }
 QTimeEdit { background:#181a1e; border:1px solid #3a3e45; border-radius:7px; padding:8px 10px; }

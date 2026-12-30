@@ -138,9 +138,11 @@ def combo(values):
 
 def field(layout, title, control, stretch=0):
     pair = box(False, 6)
-    pair.addWidget(label(title, "caption"))
+    caption = label(title, "caption")
+    pair.addWidget(caption)
     pair.addWidget(control)
     layout.addLayout(pair, stretch)
+    return caption
 
 
 def divider():
@@ -184,6 +186,262 @@ def ai_available():
     ))
 
 
+EDGE_LABELS = [
+    "Keep full frame",
+    "Trim bottom 1%",
+    "Trim bottom 2%",
+    "Trim bottom 4%",
+    "Trim bottom 6%",
+]
+OPTION_GUIDE = {
+    "restoration": {
+        "AI restoration": (
+            "Fast → Slow (GPU recommended)",
+            "Runs the selected AI denoiser, optical-flow alignment, and optional AI upscaler.",
+            "Best for noisy, soft, or dimly lit VHS tapes such as indoor family gatherings.",
+            "Preview 10 seconds first if faces move quickly or lighting is very dark.",
+        ),
+        "Fast restoration": (
+            "Fast (CPU only)",
+            "Uses motion/line repair and classic filters without neural models.",
+            "Good quick pass on older PCs or for checking timing, trims, and audio first.",
+            "Removes less grain and recovers less fine texture than AI restoration.",
+        ),
+        "No picture filters": (
+            "Fastest",
+            "Leaves picture pixels unfiltered; audio hiss, trim, and 4:3 settings still apply.",
+            "Use when you want a near-untouched viewing copy or only want tape hiss reduced.",
+            "Snow, halos, and color noise stay visible.",
+        ),
+    },
+    "strength": {
+        "Light": (
+            "Same speed",
+            "Gentle denoising, lower blend, and lighter sharpening.",
+            "Clean SP recordings where you want to keep natural grain and fast motion crisp.",
+            "Heavy snow or strong chroma blotches may still show.",
+        ),
+        "Balanced": (
+            "Default",
+            "Middle-ground noise reduction, halo suppression, and edge sharpening.",
+            "Safe starting point for most home movies and mixed indoor/outdoor tapes.",
+            "Compare with Light if faces look slightly soft.",
+        ),
+        "Heavy": (
+            "Same speed",
+            "Stronger noise smoothing, temporal blending, and dehalo.",
+            "Very noisy EP/SLP recordings, static-heavy copies, or multi-generation dubs.",
+            "Can blur fast pans or make skin look overly smooth.",
+        ),
+    },
+    "denoiser": {
+        "DRUNet (default)": (
+            "Medium / Slow",
+            "Higher-capacity neural denoiser that preserves fine structure while cleaning noise.",
+            "Best for dim indoor rooms, dark shadows, and heavy color noise.",
+            "Noticeably slower than FFDNet on long tapes.",
+        ),
+        "FFDNet (fast)": (
+            "Fast",
+            "Lighter neural denoiser tuned for speed.",
+            "Great for bright outdoor scenes, cleaner studio tapes, or long batches.",
+            "Can leave more fine grain in very noisy dark scenes.",
+        ),
+    },
+    "upscaler": {
+        "Real-ESRGAN (fast)": (
+            "Fast (default)",
+            "Balanced general-purpose detail recovery with good speed.",
+            "All-around pick for everyday home video, mixed scenes, and first previews.",
+            "Can slightly over-sharpen already noisy edges at Strong blend.",
+        ),
+        "Nomos8kSC (natural texture)": (
+            "Slow",
+            "Restores restrained, organic surface texture instead of harsh sharpening.",
+            "Scenic footage, clothing, foliage, and films where natural look matters most.",
+            "Takes longer per minute of video than Real-ESRGAN.",
+        ),
+        "UltraSharp (crisp edges)": (
+            "Slow",
+            "Emphasizes high-contrast edges, outlines, and fine linework.",
+            "On-screen titles, signage, camcorder date stamps, or animated content.",
+            "Try Subtle detail blend on close-up faces to avoid a waxy look.",
+        ),
+        "Remacri (soft photo)": (
+            "Slow",
+            "Gentle photographic detail tuned for smooth skin tones and gradients.",
+            "Portraits, weddings, recitals, and close-up interviews.",
+            "Not as crisp as UltraSharp on text or architecture.",
+        ),
+        "VHS2HD (tape cleanup)": (
+            "Medium / Slow",
+            "VHS-specific model targeting halos, ringing, and patterned tape noise.",
+            "Tapes with bright ghosts around edges or diagonal interference patterns.",
+            "Trained primarily on PAL footage—compare a 10 s preview on NTSC tapes.",
+        ),
+        "SPAN x2 (fast, natural)": (
+            "Fast",
+            "Lightweight 2x model with restrained, natural-looking sharpening.",
+            "Long tapes when you want subtle polish close to Real-ESRGAN speed.",
+            "Less aggressive on heavy mushiness or severe tape softness.",
+        ),
+        "ArtCNN C4F32 (ultra-fast)": (
+            "Ultra-fast",
+            "Sharpens brightness (luma) only and leaves color channels untouched.",
+            "Quick previews, animation, or cleaner tapes where color is already solid.",
+            "Does not reconstruct color detail or remove chroma bleed.",
+        ),
+    },
+    "detail_boost": {
+        "Off": (
+            "Fastest AI",
+            "Skips the AI upscaler completely; only the AI denoiser and cleanup run.",
+            "Maximum faithfulness when you want zero synthesized texture.",
+            "Locks the AI upscaler dropdown because no upscaler is used.",
+        ),
+        "Subtle": (
+            "25% blend",
+            "Mixes in a light touch of upscaler detail.",
+            "Safest setting for faces, talking heads, and low-light footage.",
+            "Very subtle difference on already soft distant shots.",
+        ),
+        "Balanced": (
+            "38% blend (default)",
+            "Even blend of original cleaned frame and upscaler detail.",
+            "Good default for most home movies and general family tapes.",
+            "Reduce to Subtle if text or hair shimmers in motion.",
+        ),
+        "Strong": (
+            "62% blend",
+            "Pushes crisper estimated texture and sharper edges.",
+            "Very soft tapes, distant subjects, or low-resolution transfers.",
+            "Most likely to invent false detail or look waxy/shimmery.",
+        ),
+    },
+    "hiss": {
+        "Gentle": (
+            "Up to 6 dB reduction (default)",
+            "Reduces steady background tape hiss while backing off on voices and transients.",
+            "Most VHS recordings with audible quiet hiss between lines of speech.",
+            "Leaves heavy hum or loud buzz mostly untouched.",
+        ),
+        "Moderate": (
+            "Up to 9 dB reduction",
+            "Stronger steady hiss reduction for noisier audio tracks.",
+            "Very hissy EP/SLP tapes or quiet outdoor recordings.",
+            "Check quiet dialogue and music for faint muffling.",
+        ),
+        "Off": (
+            "No noise reduction",
+            "Keeps the captured audio track as-is (no hiss filter).",
+            "Music tapes, clean hi-fi stereo tracks, or archival reference copies.",
+            "Steady hiss stays audible during quiet moments.",
+        ),
+    },
+    "edge": {
+        "Keep full frame": (
+            "0% crop",
+            "Preserves every captured pixel from top to bottom.",
+            "Clean HDMI captures or tapes without bottom tracking fuzz.",
+            "Head-switching noise bar stays visible if present.",
+        ),
+        "Trim bottom 1%": (
+            "Thin bottom strip",
+            "Crops a tiny strip off the bottom edge only.",
+            "Faint 4–10 px flicker along the bottom border.",
+            "May miss wider VHS head-switching bars.",
+        ),
+        "Trim bottom 2%": (
+            "Typical VHS bar",
+            "Crops the common ~12–20 px head-switching distortion band.",
+            "Most composite/S-Video VCR captures with a flickering bottom bar.",
+            "Slightly crops subtitles if positioned at the very bottom.",
+        ),
+        "Trim bottom 4%": (
+            "Wide bottom bar",
+            "Crops a thicker band of persistent tracking noise.",
+            "Worn tapes or older decks with heavy bottom tearing.",
+            "Removes more of the lower picture area.",
+        ),
+        "Trim bottom 6%": (
+            "Heavy crop",
+            "Aggressive crop for severe bottom-edge damage.",
+            "Last resort when tracking distortion reaches higher into the frame.",
+            "Visibly zooms/cuts into the bottom of the frame.",
+        ),
+    },
+}
+
+
+def apply_combo_tooltips(widget, category, availability=None):
+    for i in range(widget.count()):
+        name = widget.itemText(i)
+        entry = OPTION_GUIDE.get(category, {}).get(name)
+        if not entry:
+            continue
+        speed, summary, example, caveat = entry
+        tip = f"{name}  ·  {speed}\n{summary}\nExample: {example}\nWatch out: {caveat}"
+        if availability and name in availability and not availability[name]:
+            tip = f"Not installed on this PC yet.\n{tip}"
+        widget.setItemData(i, tip, Qt.ToolTipRole)
+
+
+def show_option_guide(parent, denoiser_avail, upscaler_avail, vm=False):
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Restoration options & examples")
+    dlg.resize(740, 620)
+    outer = box(False, 12, 20)
+    dlg.setLayout(outer)
+    outer.addWidget(label("Restoration options & examples", "heading"))
+    outer.addWidget(
+        label(
+            "Compare speed, look, and typical use cases. Hover over any option in the dropdowns for a quick summary.",
+            "hint",
+            True,
+        )
+    )
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    body = QWidget()
+    content = box(False, 14, 4)
+    body.setLayout(content)
+    scroll.setWidget(body)
+    outer.addWidget(scroll, 1)
+
+    sections = [
+        ("Picture cleanup", "restoration", None),
+        ("Cleanup strength", "strength", None),
+        ("AI denoiser (requires AI restoration)", "denoiser", denoiser_avail),
+        ("AI upscaler / detail model (requires AI restoration + Detail blend)", "upscaler", upscaler_avail),
+        ("Detail blend (requires AI restoration)", "detail_boost", None),
+        ("Tape hiss (audio)", "hiss", None),
+        ("Tracking noise (bottom edge crop)", "edge", None),
+    ]
+    for title, category, avail in sections:
+        content.addWidget(label(title, "subhead"))
+        card = QFrame()
+        card.setObjectName("optionGuide")
+        card_layout = box(False, 8, 12)
+        card.setLayout(card_layout)
+        for name, (speed, summary, example, caveat) in OPTION_GUIDE[category].items():
+            status = ""
+            if avail is not None:
+                if vm:
+                    status = "  ·  SSH worker"
+                elif avail.get(name):
+                    status = "  ·  Installed"
+                else:
+                    status = "  ·  Not installed"
+            card_layout.addWidget(label(f"{name}  ({speed}){status}", "caption", True))
+            card_layout.addWidget(
+                label(f"{summary}\nExample: {example}\nWatch out: {caveat}", "hint", True)
+            )
+        content.addWidget(card)
+    outer.addLayout(row(None, button("Close", dlg.accept, "check", "main")))
+    dlg.exec()
+    dlg.deleteLater()
+
+
 def restoration_fields(ui, opts, vm=False):
     method = combo(eng.RESTORE)
     ready = vm or ai_available()
@@ -191,75 +449,187 @@ def restoration_fields(ui, opts, vm=False):
     method.setCurrentText(opts.get("restoration", eng.RESTORE[1]))
     if not ready and method.currentIndex() == 0:
         method.setCurrentIndex(1)
+    apply_combo_tooltips(method, "restoration")
+
     strength = combo(eng.STRENGTHS)
     strength.setCurrentText(opts.get("strength", "Balanced"))
+    apply_combo_tooltips(strength, "strength")
+
     top = box(True, 12)
     field(top, "Picture cleanup", method)
-    field(top, "Cleanup strength", strength)
+    strength_label = field(top, "Cleanup strength", strength)
     ui.addLayout(top)
+
     denoiser = combo(eng.DENOISERS)
-    if not vm:
+    denoiser_avail = {}
+    if vm:
+        denoiser_avail = {name: True for name in eng.DENOISERS}
+    else:
         from restoration import DENOISER_SPECS
 
         for i, name in enumerate(eng.DENOISERS):
-            denoiser.model().item(i).setEnabled(DENOISER_SPECS[name].is_file())
+            ok = DENOISER_SPECS[name].is_file()
+            denoiser_avail[name] = ok
+            denoiser.model().item(i).setEnabled(ok)
     denoiser.setCurrentText(opts.get("denoiser", eng.DENOISERS[0]))
     if not denoiser.model().item(denoiser.currentIndex()).isEnabled():
         denoiser.setCurrentIndex(0)
+    apply_combo_tooltips(denoiser, "denoiser", denoiser_avail)
+
     detail_boost = combo(eng.DETAIL_BOOST)
     detail_boost.setCurrentText(opts.get("detail_boost", "Balanced"))
+    apply_combo_tooltips(detail_boost, "detail_boost")
+
     upscaler = combo(eng.UPSCALERS)
-    if not vm:
+    upscaler_avail = {}
+    if vm:
+        upscaler_avail = {name: True for name in eng.UPSCALERS}
+    else:
         from restoration import UPSCALER_SPECS
 
         for i, name in enumerate(eng.UPSCALERS):
-            upscaler.model().item(i).setEnabled(UPSCALER_SPECS[name][0].is_file())
+            ok = UPSCALER_SPECS[name][0].is_file()
+            upscaler_avail[name] = ok
+            upscaler.model().item(i).setEnabled(ok)
     upscaler.setCurrentText(opts.get("upscaler", eng.UPSCALERS[0]))
     if not upscaler.model().item(upscaler.currentIndex()).isEnabled():
         upscaler.setCurrentIndex(0)
+    apply_combo_tooltips(upscaler, "upscaler", upscaler_avail)
+
     hiss = combo(eng.HISS)
     hiss.setCurrentText(opts.get("hiss", "Gentle"))
-    edge = combo(
-        ["Keep full frame", "Trim bottom 1%", "Trim bottom 2%", "Trim bottom 4%", "Trim bottom 6%"]
-    )
+    apply_combo_tooltips(hiss, "hiss")
+
+    edge = combo(EDGE_LABELS)
     edges = [0, 1, 2, 4, 6]
-    edge.setCurrentIndex(edges.index(opts["edge"]) if opts.get("edge", 0) in edges else 0)
+    edge_val = opts.get("edge", 0)
+    edge.setCurrentIndex(edges.index(edge_val) if edge_val in edges else 0)
+    apply_combo_tooltips(edge, "edge")
+
+    ai_notice = label("", "lockNotice", True)
+    ui.addWidget(ai_notice)
+
     mid = box(True, 12)
-    field(mid, "AI denoiser", denoiser, 2)
-    field(mid, "AI upscaler", upscaler, 3)
-    field(mid, "Detail blend", detail_boost, 2)
+    denoiser_label = field(mid, "AI denoiser", denoiser, 1)
+    blend_label = field(mid, "Detail blend", detail_boost, 1)
     ui.addLayout(mid)
+    upscaler_label = field(ui, "AI upscaler (detail texture model)", upscaler)
+
     pair = box(True, 12)
     field(pair, "Tape hiss", hiss)
-    field(pair, "Tracking noise", edge)
+    edge_label = field(pair, "Tracking noise", edge)
     ui.addLayout(pair)
-    ui.addWidget(
-        label(
-            "Fast uses CPU filters. AI uses the denoiser and upscaler selected above for extra detail."
-            if ready else "Fast uses CPU filters. To enable AI restoration, open Hardware and install the optional models.",
-            "hint",
-            True,
-        )
+
+    guide_card = QFrame()
+    guide_card.setObjectName("optionGuide")
+    guide_layout = box(False, 6, 12)
+    guide_card.setLayout(guide_layout)
+    guide_title = label("Selected settings guide", "caption")
+    guide_btn = button(
+        "Compare options…",
+        lambda: show_option_guide(guide_card, denoiser_avail, upscaler_avail, vm=vm),
+        "",
+        "plain",
     )
+    guide_layout.addLayout(row(guide_title, None, guide_btn))
+    guide_body = label("", "hint", True)
+    guide_layout.addWidget(guide_body)
+    ui.addWidget(guide_card)
+
     levels = QCheckBox("Auto levels and color recovery (highlight roll-off, white balance)")
     levels.setChecked(bool(opts.get("auto_levels", True)))
+    levels.setToolTip(
+        "Balances brightness range, softens blown-out whites, and corrects mild color casts."
+    )
     ui.addWidget(levels)
+
+    def sync_box_tip(widget, category, enabled, lock_reason=""):
+        name = widget.currentText()
+        entry = OPTION_GUIDE.get(category, {}).get(name)
+        if not entry:
+            return
+        speed, summary, example, caveat = entry
+        text = f"{name}  ·  {speed}\n{summary}\nExample: {example}\nWatch out: {caveat}"
+        if not enabled and lock_reason:
+            text = f"Locked: {lock_reason}\n\n{text}"
+        widget.setToolTip(text)
 
     def update():
         active = method.currentIndex() != 2
-        edge.setEnabled(active)
-        strength.setEnabled(active)
         ai = method.currentIndex() == 0
+        upscale_on = ai and detail_boost.currentText() != "Off"
+
+        edge.setEnabled(active)
+        edge_label.setEnabled(active)
+        strength.setEnabled(active)
+        strength_label.setEnabled(active)
         denoiser.setEnabled(ai)
+        denoiser_label.setEnabled(ai)
         detail_boost.setEnabled(ai)
-        upscaler.setEnabled(ai and detail_boost.currentText() != "Off")
+        blend_label.setEnabled(ai)
+        upscaler.setEnabled(upscale_on)
+        upscaler_label.setEnabled(upscale_on)
         levels.setEnabled(active)
 
-    method.currentIndexChanged.connect(update)
-    detail_boost.currentIndexChanged.connect(update)
+        lock_reason = ""
+        if not ready:
+            lock_reason = (
+                "AI models aren't installed on this PC yet. Open Hardware → Install AI "
+                "(or configure an SSH worker) to unlock AI options."
+            )
+            ai_notice.setText(f"AI options locked: {lock_reason}")
+            ai_notice.show()
+        elif not ai:
+            lock_reason = (
+                f"Picture cleanup is set to {method.currentText()}. "
+                "Switch Picture cleanup to AI restoration to adjust AI denoiser, upscaler, and Detail blend."
+            )
+            ai_notice.setText(f"AI options locked: {lock_reason}")
+            ai_notice.show()
+        elif not upscale_on:
+            lock_reason = "Detail blend is set to Off, so the AI upscaler is skipped."
+            ai_notice.setText(lock_reason)
+            ai_notice.show()
+        else:
+            ai_notice.hide()
+
+        sync_box_tip(method, "restoration", True)
+        sync_box_tip(strength, "strength", active, "Select AI or Fast restoration to adjust strength.")
+        sync_box_tip(denoiser, "denoiser", ai, lock_reason)
+        sync_box_tip(detail_boost, "detail_boost", ai, lock_reason)
+        sync_box_tip(upscaler, "upscaler", upscale_on, lock_reason)
+        sync_box_tip(hiss, "hiss", True)
+        sync_box_tip(edge, "edge", active, "Select AI or Fast restoration to crop bottom tracking noise.")
+
+        lines = [f"• {method.currentText()}: {OPTION_GUIDE['restoration'][method.currentText()][2]}"]
+        if ai:
+            lines.append(
+                f"• {denoiser.currentText()}: {OPTION_GUIDE['denoiser'][denoiser.currentText()][1]}"
+            )
+            if upscale_on:
+                lines.append(
+                    f"• {upscaler.currentText()} · {detail_boost.currentText()} blend: "
+                    f"{OPTION_GUIDE['upscaler'][upscaler.currentText()][2]}"
+                )
+            else:
+                lines.append("• Detail blend Off: skips the AI upscaler for maximum faithfulness.")
+        elif active:
+            lines.append(
+                f"• Strength ({strength.currentText()}): {OPTION_GUIDE['strength'][strength.currentText()][1]}"
+            )
+        lines.append(
+            f"• Tape hiss ({hiss.currentText()}): {OPTION_GUIDE['hiss'][hiss.currentText()][1]}"
+        )
+        guide_body.setText("\n".join(lines))
+
+    for widget in (method, strength, denoiser, detail_boost, upscaler, hiss, edge):
+        widget.currentIndexChanged.connect(update)
     update()
     aspect = QCheckBox("Restore stretched picture to 4:3 in cleaned clips")
     aspect.setChecked(opts.get("correct_aspect", False))
+    aspect.setToolTip(
+        "Fixes horizontally stretched 16:9 captures of 4:3 VHS tapes. Leave off if black side bars are already present."
+    )
     ui.addWidget(aspect)
     return lambda: {
         "restoration": method.currentText(),
@@ -908,7 +1278,7 @@ class Window(QMainWindow):
     def options(self):
         dlg = QDialog(self)
         dlg.setWindowTitle("Recording and cleanup")
-        dlg.setFixedWidth(500)
+        dlg.setFixedWidth(620)
         ui = box(False, 14, 24)
         dlg.setLayout(ui)
         quality = combo(eng.SIZES)
@@ -1407,14 +1777,14 @@ class Window(QMainWindow):
             return
         d = eng.load(p)
         dlg = QDialog(self)
-        dlg.setFixedWidth(510)
+        dlg.setFixedWidth(620)
         dlg.setWindowTitle("Regenerate clips from original")
-        ui = box(False, 15, 24)
+        ui = box(False, 14, 24)
         dlg.setLayout(ui)
         settings = restoration_fields(ui, {**self.cleanup_settings, **d}, self.use_vm)
         ui.addWidget(
             label(
-                "Gentle reduces steady hiss while protecting quiet sounds. Original.mkv is never modified; old cleaned versions stay in the folder until deleted.",
+                "Original.mkv is never modified; old cleaned versions stay in the folder until deleted.",
                 "hint",
                 True,
             )

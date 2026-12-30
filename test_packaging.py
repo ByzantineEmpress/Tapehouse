@@ -108,3 +108,49 @@ class PackagingHelperTests(unittest.TestCase):
 
     def test_b70_tools_dir_source_mode(self):
         self.assertEqual(b70.tools_dir(), b70.ROOT / "tools")
+
+    def test_option_guide_covers_every_choice(self):
+        self.assertEqual(set(app.OPTION_GUIDE["restoration"]), set(engine.RESTORE))
+        self.assertEqual(set(app.OPTION_GUIDE["strength"]), set(engine.STRENGTHS))
+        self.assertEqual(set(app.OPTION_GUIDE["denoiser"]), set(engine.DENOISERS))
+        self.assertEqual(set(app.OPTION_GUIDE["upscaler"]), set(engine.UPSCALERS))
+        self.assertEqual(set(app.OPTION_GUIDE["detail_boost"]), set(engine.DETAIL_BOOST))
+        self.assertEqual(set(app.OPTION_GUIDE["hiss"]), set(engine.HISS))
+        self.assertEqual(set(app.OPTION_GUIDE["edge"]), set(app.EDGE_LABELS))
+
+    def test_restoration_fields_lock_reasons_and_enablement(self):
+        from PySide6.QtWidgets import QComboBox, QLabel, QVBoxLayout, QWidget
+
+        app.QApplication.instance() or app.QApplication([])
+
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        with patch.object(app, "ai_available", return_value=False):
+            app.restoration_fields(layout, {"restoration": engine.RESTORE[0]}, vm=False)
+        combos = host.findChildren(QComboBox)
+        # Order: method, strength, denoiser, detail_boost, upscaler, hiss, edge
+        self.assertFalse(combos[2].isEnabled())
+        self.assertFalse(combos[3].isEnabled())
+        self.assertFalse(combos[4].isEnabled())
+        notice = host.findChild(QLabel, "lockNotice")
+        self.assertIsNotNone(notice)
+        self.assertIn("Install AI", notice.text())
+
+        host_ai = QWidget()
+        layout_ai = QVBoxLayout(host_ai)
+        app.restoration_fields(
+            layout_ai,
+            {"restoration": engine.RESTORE[0], "detail_boost": "Balanced"},
+            vm=True,
+        )
+        ai_combos = host_ai.findChildren(QComboBox)
+        self.assertTrue(ai_combos[2].isEnabled())
+        self.assertTrue(ai_combos[3].isEnabled())
+        self.assertTrue(ai_combos[4].isEnabled())
+        ai_combos[3].setCurrentText("Off")
+        self.assertFalse(ai_combos[4].isEnabled())
+        ai_combos[0].setCurrentText(engine.RESTORE[1])
+        self.assertFalse(ai_combos[2].isEnabled())
+        ai_notice = host_ai.findChild(QLabel, "lockNotice")
+        self.assertIn("Fast restoration", ai_notice.text())
+
