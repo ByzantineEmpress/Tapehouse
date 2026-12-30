@@ -126,21 +126,6 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Determine version tag
-        id: ver
-        shell: pwsh
-        run: |
-          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            $tag = "${{ github.ref_name }}"
-          } elseif ("${{ inputs.release_tag }}") {
-            $tag = "${{ inputs.release_tag }}"
-          } else {
-            $v = python -c "import engine; print(engine.VERSION)"
-            $tag = "v$v"
-          }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Building version tag: $tag"
-
       - name: Cache FFmpeg essentials
         id: ffmpeg-cache
         uses: actions/cache@v4
@@ -193,6 +178,22 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-ai.txt -r requirements-build.txt
+
+      - name: Determine version tag
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.release_tag }}") {
+            $tag = "${{ inputs.release_tag }}"
+          } else {
+            $v = python -c "import engine; print(engine.VERSION)"
+            if ($LASTEXITCODE -ne 0 -or -not $v) { throw "Failed to read engine.VERSION" }
+            $tag = "v$($v.Trim())"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building version tag: $tag"
 
       - name: Build portable ZIP and Windows installer
         run: python release/build.py --version "${{ steps.ver.outputs.tag }}" --ffmpeg-dir "$env:FFMPEG_BIN"
