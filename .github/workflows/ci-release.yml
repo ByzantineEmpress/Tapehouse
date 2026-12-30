@@ -13,6 +13,11 @@ on:
         required: false
         default: ""
 
+env:
+  FFMPEG_VERSION: "9.1"
+  FFMPEG_URL: "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+  FFMPEG_SHA256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+
 permissions:
   contents: read
 
@@ -60,21 +65,39 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Cache FFmpeg essentials
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffmpeg-bin
+          key: ffmpeg-essentials-${{ env.FFMPEG_VERSION }}-${{ env.FFMPEG_SHA256 }}
+
       - name: Install FFmpeg essentials (SHA-256 verified)
         shell: pwsh
         run: |
-          $zip = "$env:RUNNER_TEMP\ffmpeg-release-essentials.zip"
-          $shaUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"
-          $expected = (Invoke-RestMethod -Uri $shaUrl).Trim().Split()[0].ToLowerInvariant()
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip
-          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw "FFmpeg SHA-256 mismatch: expected $expected, got $actual"
+          $bin = "$env:RUNNER_TEMP\ffmpeg-bin"
+          if (-not (Test-Path "$bin\ffmpeg.exe")) {
+            $zip = "$env:RUNNER_TEMP\ffmpeg-release-essentials.zip"
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile $zip
+                break
+              } catch {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Seconds (5 * $attempt)
+              }
+            }
+            $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $env:FFMPEG_SHA256) {
+              throw "FFmpeg SHA-256 mismatch: expected $env:FFMPEG_SHA256, got $actual"
+            }
+            $dest = "$env:RUNNER_TEMP\ffmpeg"
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $srcBin = (Get-ChildItem -Path $dest -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1).DirectoryName
+            if (-not $srcBin) { throw "ffmpeg.exe not found in archive" }
+            New-Item -ItemType Directory -Path $bin -Force | Out-Null
+            Copy-Item "$srcBin\ffmpeg.exe", "$srcBin\ffprobe.exe" -Destination $bin -Force
           }
-          $dest = "$env:RUNNER_TEMP\ffmpeg"
-          Expand-Archive -Path $zip -DestinationPath $dest -Force
-          $bin = (Get-ChildItem -Path $dest -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1).DirectoryName
-          if (-not $bin) { throw "ffmpeg.exe not found in archive" }
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install dependencies
@@ -118,21 +141,39 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "Building version tag: $tag"
 
+      - name: Cache FFmpeg essentials
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffmpeg-bin
+          key: ffmpeg-essentials-${{ env.FFMPEG_VERSION }}-${{ env.FFMPEG_SHA256 }}
+
       - name: Install FFmpeg essentials (SHA-256 verified)
         shell: pwsh
         run: |
-          $zip = "$env:RUNNER_TEMP\ffmpeg-release-essentials.zip"
-          $shaUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"
-          $expected = (Invoke-RestMethod -Uri $shaUrl).Trim().Split()[0].ToLowerInvariant()
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip
-          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw "FFmpeg SHA-256 mismatch: expected $expected, got $actual"
+          $bin = "$env:RUNNER_TEMP\ffmpeg-bin"
+          if (-not (Test-Path "$bin\ffmpeg.exe")) {
+            $zip = "$env:RUNNER_TEMP\ffmpeg-release-essentials.zip"
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile $zip
+                break
+              } catch {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Seconds (5 * $attempt)
+              }
+            }
+            $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $env:FFMPEG_SHA256) {
+              throw "FFmpeg SHA-256 mismatch: expected $env:FFMPEG_SHA256, got $actual"
+            }
+            $dest = "$env:RUNNER_TEMP\ffmpeg"
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $srcBin = (Get-ChildItem -Path $dest -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1).DirectoryName
+            if (-not $srcBin) { throw "ffmpeg.exe not found in archive" }
+            New-Item -ItemType Directory -Path $bin -Force | Out-Null
+            Copy-Item "$srcBin\ffmpeg.exe", "$srcBin\ffprobe.exe" -Destination $bin -Force
           }
-          $dest = "$env:RUNNER_TEMP\ffmpeg"
-          Expand-Archive -Path $zip -DestinationPath $dest -Force
-          $bin = (Get-ChildItem -Path $dest -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1).DirectoryName
-          if (-not $bin) { throw "ffmpeg.exe not found in archive" }
           "FFMPEG_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
