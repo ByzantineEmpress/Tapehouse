@@ -1,7 +1,10 @@
 .venv/
 .ruff_cache/
+build/
+dist/
 tools/
 Tapehouse.lnk
+Tapehouse.ini
 __pycache__/
 *.log
 scratch/

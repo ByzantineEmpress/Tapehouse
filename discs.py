@@ -5,7 +5,7 @@ import json
 import math
 import shutil
 import struct
-import subprocess
+import subprocess  # nosemgrep: gitlab.bandit.B404
 import tempfile
 from pathlib import Path
 from uuid import uuid4
@@ -17,6 +17,7 @@ import win32file
 from win32com.client import Dispatch, GetObject
 
 from engine import (
+    APP_DIR,
     FF,
     HIDDEN,
     clip_restoration_info,
@@ -26,7 +27,7 @@ from engine import (
     timestamp,
 )
 
-HERE = Path(__file__).resolve().parent
+HERE = APP_DIR
 GB = 1_000_000_000
 RESERVE = 256_000_000
 BLOCK = 4 * 1024 * 1024
@@ -124,25 +125,50 @@ def _selected_indices(data, clip_indices=None):
     return indices
 
 
+def _clip_path(root, relative):
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root) or path.suffix != ".mp4":
+        raise ValueError("Invalid clip path in tape.json.")
+    return path
+
+
 def payload(folder, clip_indices=None):
     data = load(folder)
-    cleaned = data["cleaned"]
     indices = _selected_indices(data, clip_indices)
-    files = [folder / "Original.mkv", folder / "tape.json"]
-    for i in indices:
-        relative = cleaned[i]
-        p = (folder / relative).resolve()
-        if not p.is_relative_to(folder.resolve()) or p.suffix != ".mp4":
-            raise ValueError("Invalid clip path in tape.json.")
-        files.append(p)
-    return files
+    root = folder.resolve()
+    return [folder / "Original.mkv", folder / "tape.json"] + [
+        _clip_path(root, data["cleaned"][i]) for i in indices
+    ]
+
+
+class ArchiveEstimate:
+    """One snapshot per disc list. Building a disc always revalidates the live files."""
+
+    def __init__(self, folder, cleaned):
+        self.root = folder.resolve()
+        self.cleaned = cleaned
+        self.sizes = {}
+
+    def estimate(self, selected, budget):
+        for i in selected:
+            if i not in self.sizes:
+                p = _clip_path(self.root, self.cleaned[i])
+                self.sizes[i] = (p, p.stat().st_size)
+        files = [(p, p.stat().st_size) for p in (self.root / "Original.mkv", self.root / "tape.json")]
+        files.extend(self.sizes[i] for i in selected)
+        return len(_pack(files, budget)), sum(size for _, size in files)
 
 
 def plan(files, budget):
+    return _pack([(p, p.stat().st_size) for p in files], budget)
+
+
+def _pack(files, budget):
     """Pack intact files first when possible. Split only individual oversized files."""
+    if budget <= 0:
+        raise ValueError("Disc capacity must exceed the reserved space.")
     discs, remaining = [[]], budget
-    for path in sorted(files, key=lambda p: p.stat().st_size, reverse=True):
-        length = path.stat().st_size
+    for path, length in sorted(files, key=lambda item: item[1], reverse=True):
         pos = part = 0
         while pos < length:
             if not remaining or (length <= budget and length > remaining):
@@ -218,8 +244,13 @@ def udf(source, target, label, capacity, stop, emit, revision=0x201):
 
 def archive(folder, output, capacity, stop, emit, clip_indices=None):
     files = payload(folder, clip_indices)
-    volumes = plan(files, capacity - RESERVE)
-    required = sum(p.stat().st_size for p in files)
+    sizes = [(p, p.stat().st_size) for p in files]
+    volumes = _pack(sizes, capacity - RESERVE)
+    required = sum(size for _, size in sizes)
+    pieces = {p: [] for p in files}
+    for volume in volumes:
+        for path, name, _, _ in volume:
+            pieces[path].append(name)
     available = shutil.disk_usage(output).free
     if available < required + min(required, capacity) + len(volumes) * 10_000_000:
         raise ValueError("Not enough disk space to build all archive images and one temporary volume.")
@@ -235,18 +266,18 @@ def archive(folder, output, capacity, stop, emit, clip_indices=None):
         return _emit
 
     manifest = []
-    for p in files:
-        span = 0.20 * (p.stat().st_size / total_bytes)
+    for p, size in sizes:
+        span = 0.20 * (size / total_bytes)
         base = 0.20 * (checked_done / total_bytes)
         manifest.append(
             {
                 "file": p.name,
                 "sha256": checksum(p, stop, weighted_emit(base, span)),
                 "directory": p.parent.name if p.suffix == ".mp4" else "",
-                "pieces": [name for volume in volumes for f, name, _, _ in volume if p == f],
+                "pieces": pieces[p],
             }
         )
-        checked_done += p.stat().st_size
+        checked_done += size
     staged_done = 0
     for i, volume in enumerate(volumes, 1):
         label = f"TAPE_{i:03}_OF_{len(volumes):03}"

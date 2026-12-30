@@ -3,10 +3,11 @@
 import json
 import math
 import struct
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -20,9 +21,22 @@ from title_worker import CHUNK, SAMPLE_RATE
 REMOTE = b70.REMOTE + "/titles"
 
 
+def local_worker_command(local_port):
+    if engine.is_frozen():
+        return [sys.executable, "--title-worker", "pictures", str(local_port)]
+    return [
+        sys.executable,
+        "-u",
+        str(Path(__file__).with_name("title_worker.py")),
+        "pictures",
+        str(local_port),
+    ]
+
+
 def worker_command():
+    # Share the restoration directory lock with worker_sync while analyzing a title.
     return (
-        f"cd {REMOTE} && exec env HF_HUB_OFFLINE=1 "
+        f"cd {REMOTE} && exec flock -s -F .. env HF_HUB_OFFLINE=1 "
         f"TAPEHOUSE_VISION_PORT={b70.vision_port()} nice -n 10 env/bin/python -u title_worker.py"
     )
 
@@ -95,14 +109,17 @@ def packet(process, data):
 def samples(track, stop):
     seconds = float(track.count / track.rate)
     count = min(track.count, max(5, min(16, math.ceil(seconds / 100))))
-    pictures = []
-    for i in range(count):
+
+    def sample(i):
         if stop.is_set():
             raise InterruptedError
         frame = min(track.count - 1, int((i + 0.5) * track.count / count))
         image = track.read(frame).scaled(448, 252, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        pictures.append([round(float(frame / track.rate), 2), jpeg_data(image, 82)])
-    return pictures
+        return [round(float(frame / track.rate), 2), jpeg_data(image, 82)]
+
+    # Bound simultaneous decoders and preserve chronological order for the model.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return list(pool.map(sample, range(count)))
 
 
 def analyze(track, context, stop, progress, *, local_port=None, model=""):
@@ -111,13 +128,7 @@ def analyze(track, context, stop, progress, *, local_port=None, model=""):
     progress("Starting local analysis…" if local_port else "Connecting to the SSH worker…")
     try:
         if local_port:
-            command = [
-                sys.executable,
-                "-u",
-                str(Path(__file__).with_name("title_worker.py")),
-                "pictures",
-                str(local_port),
-            ]
+            command = local_worker_command(local_port)
             with child(command, stop, remote=True) as helper:
                 if not json.loads(helper.stdout.readline(16384)).get("ready"):
                     raise ValueError("Unable to start the local title helper.")

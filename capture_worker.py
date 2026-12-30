@@ -3,7 +3,7 @@
 import json
 import os
 import statistics
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import sys
 import tempfile
 import threading
@@ -170,9 +170,15 @@ def worker():
         emit("error", str(exc))
 
 
+def worker_command():
+    if engine.is_frozen():
+        return [sys.executable, "--capture-worker"]
+    return [sys.executable, "-u", str(Path(__file__).resolve())]
+
+
 def capture(cfg, root, record, stop, emit):
     """Use a private protocol so a recording and a restoration never share stop signals."""
-    command = [sys.executable, "-u", str(Path(__file__).resolve())]
+    command = worker_command()
     with sp.Popen(command, stdin=sp.PIPE, stdout=sp.PIPE, creationflags=engine.HIDDEN) as child:
         child.stdin.write(
             json.dumps({"settings": asdict(cfg), "root": str(root), "record": record}).encode() + b"\n"

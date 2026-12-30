@@ -1,4 +1,4 @@
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import tempfile
 import threading
 import time
@@ -271,6 +271,8 @@ class RestorationTests(unittest.TestCase):
                     qt.processEvents()
                     self.assertFalse(errors, errors)
                     self.assertLess(time.monotonic(), end)
+                    # Yield to the Qt event loop while the worker finishes.
+                    # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep
                     time.sleep(0.01)
 
             with (

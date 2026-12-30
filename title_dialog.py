@@ -20,7 +20,15 @@ from PySide6.QtWidgets import (
 )
 
 import b70
+import engine
 import title_ai
+
+
+def open_settings():
+    ini = engine.portable_settings_path()
+    if ini is not None:
+        return QSettings(str(ini), QSettings.IniFormat)
+    return QSettings("Tapehouse", "Recorder")
 
 
 class Events(QObject):
@@ -53,7 +61,7 @@ class TitleDialog(QDialog):
             return widget
 
         label("Suggest scene titles", "heading")
-        self.prefs = QSettings("Tapehouse", "Recorder")
+        self.prefs = open_settings()
         controls = QHBoxLayout()
         layout.addLayout(controls)
         self.source = QComboBox()

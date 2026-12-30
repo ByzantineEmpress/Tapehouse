@@ -1,6 +1,6 @@
 import ctypes
 import shutil
-import subprocess
+import subprocess  # nosemgrep: gitlab.bandit.B404
 import sys
 import threading
 import time
@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QObject,
     QProcess,
     QSettings,
+    QSignalBlocker,
     QSize,
     QStandardPaths,
     Qt,
@@ -22,7 +23,7 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QColor, QDesktopServices, QImage
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -53,10 +54,25 @@ import capture_worker
 import discs
 import engine as eng
 import processing
+import updater
 from art import CORAL, GREY, INK, WHITE, Logo, Meter, Screen, Switch, icon
 from comparison import Comparison, Pair
 
-BASE = Path(__file__).resolve().parent
+BASE = eng.APP_DIR
+
+
+def open_settings():
+    ini = eng.portable_settings_path()
+    if ini is not None:
+        return QSettings(str(ini), QSettings.IniFormat)
+    return QSettings("Tapehouse", "Recorder")
+
+
+def app_icon():
+    ico = BASE / "Tapehouse.ico"
+    if ico.is_file():
+        return QIcon(str(ico))
+    return icon("tape", CORAL)
 
 
 def box(horizontal=False, gap=12, pad=0):
@@ -181,6 +197,15 @@ def restoration_fields(ui, opts, vm=False):
     field(top, "Picture cleanup", method)
     field(top, "Cleanup strength", strength)
     ui.addLayout(top)
+    denoiser = combo(eng.DENOISERS)
+    if not vm:
+        from restoration import DENOISER_SPECS
+
+        for i, name in enumerate(eng.DENOISERS):
+            denoiser.model().item(i).setEnabled(DENOISER_SPECS[name].is_file())
+    denoiser.setCurrentText(opts.get("denoiser", eng.DENOISERS[0]))
+    if not denoiser.model().item(denoiser.currentIndex()).isEnabled():
+        denoiser.setCurrentIndex(0)
     detail_boost = combo(eng.DETAIL_BOOST)
     detail_boost.setCurrentText(opts.get("detail_boost", "Balanced"))
     upscaler = combo(eng.UPSCALERS)
@@ -200,6 +225,7 @@ def restoration_fields(ui, opts, vm=False):
     edges = [0, 1, 2, 4, 6]
     edge.setCurrentIndex(edges.index(opts["edge"]) if opts.get("edge", 0) in edges else 0)
     mid = box(True, 12)
+    field(mid, "AI denoiser", denoiser, 2)
     field(mid, "AI upscaler", upscaler, 3)
     field(mid, "Detail blend", detail_boost, 2)
     ui.addLayout(mid)
@@ -209,7 +235,7 @@ def restoration_fields(ui, opts, vm=False):
     ui.addLayout(pair)
     ui.addWidget(
         label(
-            "Fast uses CPU filters. AI uses the model selected above for extra detail."
+            "Fast uses CPU filters. AI uses the denoiser and upscaler selected above for extra detail."
             if ready else "Fast uses CPU filters. To enable AI restoration, open Hardware and install the optional models.",
             "hint",
             True,
@@ -224,6 +250,7 @@ def restoration_fields(ui, opts, vm=False):
         edge.setEnabled(active)
         strength.setEnabled(active)
         ai = method.currentIndex() == 0
+        denoiser.setEnabled(ai)
         detail_boost.setEnabled(ai)
         upscaler.setEnabled(ai and detail_boost.currentText() != "Off")
         levels.setEnabled(active)
@@ -237,6 +264,7 @@ def restoration_fields(ui, opts, vm=False):
     return lambda: {
         "restoration": method.currentText(),
         "strength": strength.currentText(),
+        "denoiser": denoiser.currentText(),
         "detail_boost": detail_boost.currentText(),
         "upscaler": upscaler.currentText(),
         "auto_levels": levels.isChecked(),
@@ -257,10 +285,10 @@ class Window(QMainWindow):
     def __init__(self, external=None):
         super().__init__()
         self.setWindowTitle("Tapehouse  ·  VHS Recorder")
-        self.setWindowIcon(icon("tape", CORAL))
+        self.setWindowIcon(app_icon())
         self.setMinimumSize(960, 620)
         self.resize(1230, 820)
-        self.prefs = QSettings("Tapehouse", "Recorder")
+        self.prefs = open_settings()
         videos = Path(QStandardPaths.writableLocation(QStandardPaths.MoviesLocation))
         self.root = Path(self.prefs.value("folder", str(videos / "Tapehouse")))
         self.events = Events()
@@ -308,6 +336,8 @@ class Window(QMainWindow):
         for idx, (title, symbol) in enumerate(
             [("Capture", "capture"), ("Library", "library"), ("Blu-ray", "disc")]
         ):
+            # Semgrep's return-in-init rule misclassifies lambdas in __init__.
+            # nosemgrep: python.lang.correctness.return-in-init.return-in-init
             w = button(title, lambda i=idx: self.switch(i), symbol, "nav")
             w.setCheckable(True)
             nav.addWidget(w)
@@ -318,6 +348,11 @@ class Window(QMainWindow):
             self.encoder = "Auto"
         self.hardware_btn = button("Hardware", self.hardware, "options", "plain")
         nav.addWidget(self.hardware_btn)
+        self.update_btn = button("Updates", self.check_updates, "refresh", "plain")
+        self.update_btn.setToolTip(f"Tapehouse v{eng.VERSION} · Check for signed updates")
+        if not (eng.is_frozen() and not eng.is_portable()):
+            self.update_btn.hide()
+        nav.addWidget(self.update_btn)
         self.processor = combo(["This PC"] + (["SSH worker"] if b70.HOST else []))
         if not b70.HOST:
             self.processor.hide()
@@ -475,6 +510,7 @@ class Window(QMainWindow):
         self.cleanup_settings = {
             "restoration": self.prefs.value("restoration", eng.RESTORE[0] if ai_available() else eng.RESTORE[1]),
             "strength": self.prefs.value("strength", "Balanced"),
+            "denoiser": self.prefs.value("denoiser", eng.DENOISERS[0]),
             "detail_boost": self.prefs.value("detail_boost", "Balanced"),
             "upscaler": self.prefs.value("upscaler", eng.UPSCALERS[0]),
             "auto_levels": self.prefs.value("auto_levels", "yes") == "yes",
@@ -671,7 +707,13 @@ class Window(QMainWindow):
         dlg.setFixedWidth(440)
         ui = box(False, 14, 24)
         dlg.setLayout(ui)
-        status = label("Installing Python packages and downloading models…", "caption", True)
+        status = label(
+            "Downloading optional AI models…"
+            if eng.is_frozen()
+            else "Installing Python packages and downloading models…",
+            "caption",
+            True,
+        )
         ui.addWidget(status)
         bar = QProgressBar()
         bar.setRange(0, 0)
@@ -681,7 +723,10 @@ class Window(QMainWindow):
         process.setProcessChannelMode(QProcess.MergedChannels)
         process.finished.connect(dlg.accept)
         process.errorOccurred.connect(dlg.accept)
-        process.start(str(BASE / ".venv/Scripts/python.exe"), [str(BASE / "setup_local.py"), package])
+        if eng.is_frozen():
+            process.start(sys.executable, ["--setup-ai", package])
+        else:
+            process.start(str(BASE / ".venv/Scripts/python.exe"), [str(BASE / "setup_local.py"), package])
         if not dlg.exec():
             process.kill()
             process.waitForFinished()
@@ -697,6 +742,159 @@ class Window(QMainWindow):
                 if b70.HOST:
                     message += " Run the SSH worker installer again before using it remotely."
             QMessageBox.information(self, "AI installed", message)
+        dlg.deleteLater()
+
+    def check_updates(self):
+        class UpdateSignals(QObject):
+            checked = Signal(object, str)
+            progress = Signal(int, int)
+            downloaded = Signal(str, str)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Tapehouse updates")
+        dlg.setFixedWidth(480)
+        ui = box(False, 14, 24)
+        dlg.setLayout(ui)
+        heading = label(f"Checking for updates (current v{eng.VERSION})…", "heading", True)
+        ui.addWidget(heading)
+        detail = label(f"Source: {updater.REPO} · Ed25519 signature verification", "hint", True)
+        ui.addWidget(detail)
+        notes = QTextEdit()
+        notes.setReadOnly(True)
+        notes.setFixedHeight(140)
+        notes.hide()
+        ui.addWidget(notes)
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        ui.addWidget(bar)
+        install_btn = button("Install update", lambda: None, "check", "main")
+        install_btn.hide()
+        close_btn = button("Close", dlg.reject)
+        ui.addLayout(row(None, close_btn, install_btn))
+
+        signals = UpdateSignals(dlg)
+        state = {"info": None, "stop": threading.Event(), "downloading": False}
+
+        def on_checked(info, error):
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.hide()
+            if error:
+                heading.setText("Update check failed")
+                detail.setText(error)
+                return
+            if info is None:
+                heading.setText(f"Tapehouse v{eng.VERSION} is up to date")
+                detail.setText(f"Verified against {updater.REPO}.")
+                return
+            state["info"] = info
+            size_mb = info.expected_size / (1024 * 1024)
+            heading.setText(f"Tapehouse {info.tag} is available")
+            detail.setText(
+                f"Current v{eng.VERSION} → v{info.version} ({size_mb:.1f} MB) · "
+                f"Verified signature from {updater.REPO}"
+            )
+            if info.notes:
+                notes.setPlainText(info.notes)
+                notes.show()
+            install_btn.show()
+
+        def on_progress(done, total):
+            if total > 0:
+                bar.setRange(0, 100)
+                bar.setValue(min(100, int(done * 100 / total)))
+                detail.setText(
+                    f"Downloading update… {done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB"
+                )
+
+        def on_downloaded(path, error):
+            state["downloading"] = False
+            if error:
+                bar.hide()
+                close_btn.setEnabled(True)
+                install_btn.setEnabled(True)
+                heading.setText("Update blocked")
+                detail.setText(error)
+                return
+            try:
+                updater.launch_installer(path, state["info"].expected_sha256)
+            except (OSError, updater.UpdateError) as exc:
+                bar.hide()
+                close_btn.setEnabled(True)
+                install_btn.setEnabled(True)
+                heading.setText("Could not launch installer")
+                detail.setText(str(exc))
+                return
+            dlg.accept()
+            QTimer.singleShot(0, self.close)
+
+        def start_download():
+            if self.input_mode or self.mode:
+                QMessageBox.information(
+                    dlg,
+                    "Tapehouse busy",
+                    "Stop recording, restoration, or disc creation before installing an update.",
+                )
+                return
+            info = state["info"]
+            if info is None or state["downloading"]:
+                return
+            state["downloading"] = True
+            install_btn.setEnabled(False)
+            close_btn.setText("Cancel")
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.show()
+            detail.setText("Starting verified download…")
+
+            def worker():
+                try:
+                    path = updater.download_and_verify(
+                        info,
+                        progress=lambda d, t: signals.progress.emit(d, t),
+                        stop=state["stop"],
+                    )
+                except InterruptedError:
+                    try:
+                        signals.downloaded.emit("", "Update cancelled.")
+                    except RuntimeError:
+                        return
+                except (OSError, updater.UpdateError) as exc:
+                    try:
+                        signals.downloaded.emit("", str(exc))
+                    except RuntimeError:
+                        return
+                else:
+                    try:
+                        signals.downloaded.emit(str(path), "")
+                    except RuntimeError:
+                        return
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        install_btn.clicked.disconnect()
+        install_btn.clicked.connect(start_download)
+        signals.checked.connect(on_checked)
+        signals.progress.connect(on_progress)
+        signals.downloaded.connect(on_downloaded)
+
+        def check_worker():
+            try:
+                info = updater.check_for_update()
+            except updater.UpdateError as exc:
+                try:
+                    signals.checked.emit(None, str(exc))
+                except RuntimeError:
+                    return
+            else:
+                try:
+                    signals.checked.emit(info, "")
+                except RuntimeError:
+                    return
+
+        dlg.rejected.connect(state["stop"].set)
+        threading.Thread(target=check_worker, daemon=True).start()
+        dlg.exec()
         dlg.deleteLater()
 
     def size_summary(self):
@@ -741,7 +939,7 @@ class Window(QMainWindow):
             self.quality = quality.currentText()
             self.cleanup_settings = settings()
             self.prefs.setValue("quality", self.quality)
-            for k in ("restoration", "strength", "detail_boost", "upscaler", "hiss", "edge"):
+            for k in ("restoration", "strength", "denoiser", "detail_boost", "upscaler", "hiss", "edge"):
                 self.prefs.setValue(k, self.cleanup_settings[k])
             self.prefs.setValue("timeout", self.timeout)
             self.prefs.setValue("auto_levels", "yes" if self.cleanup_settings["auto_levels"] else "no")
@@ -890,9 +1088,14 @@ class Window(QMainWindow):
         current = self.latest or self.selected()
         prev_disc = self.disc_tape.currentData()
         self.latest = None
+        with QSignalBlocker(self.list), QSignalBlocker(self.disc_tape):
+            self._populate_tapes(current, prev_disc)
+            self.select()
+        self.populate_disc_clips()
+
+    def _populate_tapes(self, current, prev_disc):
         self.list.clear()
         self.tapes = []
-        self.disc_tape.blockSignals(True)
         self.disc_tape.clear()
         for p in sorted(self.root.glob("*/tape.json"), reverse=True):
             try:
@@ -919,10 +1122,7 @@ class Window(QMainWindow):
                 if self.disc_tape.itemData(i) == prev_disc:
                     self.disc_tape.setCurrentIndex(i)
                     break
-        self.disc_tape.blockSignals(False)
         self.list.setCurrentRow(self.tapes.index(current) if current in self.tapes else 0)
-        self.select()
-        self.populate_disc_clips()
 
     def _clip_item(self, d, index, checked):
         rel = d["cleaned"][index]
@@ -961,7 +1161,7 @@ class Window(QMainWindow):
             self.regen_clip.setText("Regenerate selected")
             self.regen_clip.setEnabled(False)
             return
-        checked = len(self._checked_set(tape, count))
+        checked = len(self.clip_checks[tape])
         has_orig = (tape / "Original.mkv").is_file()
         self.to_disc.setEnabled(checked > 0)
         self.to_disc.setText(f"Create disc ({checked})" if 0 < checked < count else "Create disc")
@@ -972,16 +1172,19 @@ class Window(QMainWindow):
         p = self.selected()
         if not p:
             return
-        self._syncing_clips = True
-        try:
-            for i in range(self.clips.count()):
-                self.clips.item(i).setCheckState(Qt.Checked if state else Qt.Unchecked)
-            self.clip_checks[p] = set(range(self.clips.count())) if state else set()
-        finally:
-            self._syncing_clips = False
-        self._update_disc_button(p, self.clips.count())
-        if self.disc_tape.currentData() == p:
-            self.populate_disc_clips()
+        self._set_all_checks(p, self.clips.count(), state)
+
+    def _set_all_checks(self, tape, count, state):
+        self.clip_checks[tape] = set(range(count)) if state else set()
+        for widget, folder in ((self.clips, self.selected()), (self.disc_clips, self.disc_tape.currentData())):
+            if folder == tape:
+                with QSignalBlocker(widget):
+                    for i in range(widget.count()):
+                        widget.item(i).setCheckState(Qt.Checked if state else Qt.Unchecked)
+        if self.selected() == tape:
+            self._update_disc_button(tape, count)
+        if self.disc_tape.currentData() == tape:
+            self.estimate_disc()
 
     def library_clip_checked(self, item):
         if self._syncing_clips:
@@ -992,14 +1195,19 @@ class Window(QMainWindow):
         idx = item.data(Qt.UserRole)
         if idx is None:
             return
-        chosen = self._checked_set(p, self.clips.count())
+        chosen = self.clip_checks[p]
         if item.checkState() == Qt.Checked:
             chosen.add(int(idx))
         else:
             chosen.discard(int(idx))
         self._update_disc_button(p, self.clips.count())
         if self.disc_tape.currentData() == p:
-            self.populate_disc_clips()
+            if int(idx) >= self.disc_clips.count():
+                self.populate_disc_clips()
+                return
+            with QSignalBlocker(self.disc_clips):
+                self.disc_clips.item(int(idx)).setCheckState(item.checkState())
+            self.estimate_disc()
 
     def selected(self):
         idx = self.list.currentRow()
@@ -1480,6 +1688,8 @@ class Window(QMainWindow):
         ranges = d.get("cleaned_ranges") or []
         count = min(len(cleaned), len(ranges))
         checked = self._checked_set(p, count)
+        self.disc_ranges = ranges
+        self.archive_estimate = discs.ArchiveEstimate(p, cleaned)
         try:
             for i in range(count):
                 self.disc_clips.addItem(self._clip_item(d, i, i in checked))
@@ -1491,16 +1701,7 @@ class Window(QMainWindow):
         p = self.disc_tape.currentData()
         if not p:
             return
-        self._syncing_clips = True
-        try:
-            for i in range(self.disc_clips.count()):
-                self.disc_clips.item(i).setCheckState(Qt.Checked if state else Qt.Unchecked)
-            self.clip_checks[p] = set(range(self.disc_clips.count())) if state else set()
-        finally:
-            self._syncing_clips = False
-        if self.selected() == p:
-            self.select()
-        self.estimate_disc()
+        self._set_all_checks(p, self.disc_clips.count(), state)
 
     def disc_clip_checked(self, item):
         if self._syncing_clips:
@@ -1511,7 +1712,7 @@ class Window(QMainWindow):
         idx = item.data(Qt.UserRole)
         if idx is None:
             return
-        chosen = self._checked_set(p, self.disc_clips.count())
+        chosen = self.clip_checks[p]
         if item.checkState() == Qt.Checked:
             chosen.add(int(idx))
         else:
@@ -1527,11 +1728,9 @@ class Window(QMainWindow):
         self.estimate_disc()
 
     def selected_disc_clips(self):
-        return [
-            int(self.disc_clips.item(i).data(Qt.UserRole))
-            for i in range(self.disc_clips.count())
-            if self.disc_clips.item(i).checkState() == Qt.Checked
-        ]
+        if not self.disc_clips.count():
+            return []
+        return sorted(self.clip_checks[self.disc_tape.currentData()])
 
     def disc_mode(self):
         return ["archive", "video", "both"][self.kind.currentIndex()]
@@ -1572,24 +1771,21 @@ class Window(QMainWindow):
         elif not selected:
             self.estimate.setText("Select at least one clip to include on disc.")
         elif mode == "both":
-            d = eng.load(p)
-            ranges = d.get("cleaned_ranges") or []
+            ranges = self.disc_ranges
             dur = sum(ranges[i][1] - ranges[i][0] for i in selected if i < len(ranges))
             self.estimate.setText(
                 f"2 Blu-ray Video images ({eng.timestamp(dur)} each): Originals.iso + Restored.iso. 720p H.264 + AC-3 stereo."
             )
         elif mode == "video":
-            d = eng.load(p)
-            ranges = d.get("cleaned_ranges") or []
+            ranges = self.disc_ranges
             dur = sum(ranges[i][1] - ranges[i][0] for i in selected if i < len(ranges))
             self.estimate.setText(
                 f"1 Blu-ray Video image ({len(selected)} clip{'s' if len(selected) != 1 else ''}, {eng.timestamp(dur)}). 720p H.264 + AC-3 stereo."
             )
         else:
             try:
-                files = discs.payload(p, selected)
-                n = len(discs.plan(files, self.gb() * discs.GB - discs.RESERVE))
-                size = sum(f.stat().st_size for f in files) / 1e9
+                n, archive_bytes = self.archive_estimate.estimate(selected, self.gb() * discs.GB - discs.RESERVE)
+                size = archive_bytes / 1e9
                 self.estimate.setText(
                     f"{size:.2f} GB   ·   {n} archive disc{'s' if n > 1 else ''}   ·   SHA-256 verification"
                 )
@@ -1879,6 +2075,9 @@ class Window(QMainWindow):
         self.screen.live = True
         self.screen.update()
         self.badge.setText("CONNECTING")
+        self.badge.setStyleSheet(
+            "color:#ff8d78;background:#482e2b" if record else "color:#85d9ba;background:#253933"
+        )
         self.status.setText("Opening input…")
         self.controls()
         self.run_worker(
@@ -2052,7 +2251,7 @@ class Window(QMainWindow):
             self.input_priority = value
         elif kind == "frame":
             raw, seconds, peak, status, warn, estimate = value
-            self.screen.picture = QImage(raw, eng.WIDTH, eng.HEIGHT, QImage.Format_RGB888).copy()
+            self.screen.picture = QImage(raw, eng.WIDTH, eng.HEIGHT, QImage.Format_RGB888)
             self.screen.update()
             self.counter.setText(eng.timestamp(seconds))
             self.meter.level = peak
@@ -2060,9 +2259,6 @@ class Window(QMainWindow):
             self.db.setText(f"{peak:.0f} dB" if peak > -95 else "– dB")
             self.badge.setText(status.upper())
             recording = self.input_mode == "capture"
-            self.badge.setStyleSheet(
-                "color:#ff8d78;background:#482e2b" if recording else "color:#85d9ba;background:#253933"
-            )
             if not self.input_stopping:
                 pressure = self.health.pressure(seconds, warn) or not self.input_priority
                 if recording and pressure and self.mode == "cleanup":
@@ -2239,8 +2435,112 @@ class Window(QMainWindow):
             event.accept()
 
 
+def self_test():
+    import importlib
+    import json
+
+    missing = []
+    required_files = (
+        "theme.qss",
+        "arrow.svg",
+        "Restore.ps1",
+        "b70.py",
+        "engine.py",
+        "restoration.py",
+        "worker_sync.py",
+    )
+    if eng.is_frozen():
+        required_files = (*required_files, "Tapehouse.ico")
+    for name in required_files:
+        if not (BASE / name).is_file():
+            missing.append(f"file:{name}")
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            missing.append(f"tool:{tool}")
+    modules = (
+        "PySide6.QtWidgets",
+        "PySide6.QtMultimedia",
+        "PySide6.QtSvg",
+        "bdmvkit",
+        "cv2",
+        "numpy",
+        "scipy",
+        "onnx",
+        "onnxconverter_common",
+        "onnxruntime",
+        "capture_worker",
+        "title_worker",
+        "setup_local",
+        "discs",
+        "restoration",
+        "b70",
+        "comparison",
+        "menu_preview",
+        "bluray_video",
+        "title_ai",
+        "title_dialog",
+        "updater",
+    )
+    providers = []
+    for mod in modules:
+        try:
+            loaded = importlib.import_module(mod)
+            if mod == "onnxruntime":
+                providers = loaded.get_available_providers()
+            elif mod == "updater":
+                loaded.load_public_key()
+        except Exception as exc:  # noqa: BLE001 - report missing runtime dependencies in JSON
+            missing.append(f"import:{mod}:{exc}")
+    report = {
+        "ok": not missing,
+        "version": eng.VERSION,
+        "frozen": eng.is_frozen(),
+        "portable": eng.is_portable(),
+        "app_dir": str(eng.APP_DIR),
+        "data_dir": str(eng.DATA_DIR),
+        "tools_dir": str(eng.TOOLS),
+        "providers": providers,
+        "missing": missing,
+    }
+    print(json.dumps(report, indent=2), flush=True)
+    return 0 if not missing else 1
+
+
+def dispatch_cli(args):
+    if args == ["--version"]:
+        print(f"Tapehouse {eng.VERSION}", flush=True)
+        return 0
+    if args == ["--self-test"]:
+        return self_test()
+    if args[:1] == ["--capture-worker"]:
+        capture_worker.worker()
+        return 0
+    if args[:1] == ["--title-worker"]:
+        import title_worker
+
+        title_worker.main(args[1:])
+        return 0
+    if args[:1] == ["--setup-ai"]:
+        import setup_local
+
+        setup_local.run_cli(args[1:])
+        return 0
+    return None
+
+
 def main():
+    code = dispatch_cli(sys.argv[1:])
+    if code is not None:
+        raise SystemExit(code)
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(eng.APP_ID)
+        except (AttributeError, OSError):
+            pass
     app = QApplication(sys.argv)
+    app.setApplicationName("Tapehouse")
+    app.setApplicationVersion(eng.VERSION)
+    app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
     app.setStyleSheet(
         (BASE / "theme.qss").read_text().replace("arrow.svg", (BASE / "arrow.svg").as_posix())

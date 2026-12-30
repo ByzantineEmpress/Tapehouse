@@ -1,6 +1,6 @@
 """Responsive, local still-frame review for the Blu-ray editor."""
 
-import subprocess
+import subprocess  # nosemgrep: gitlab.bandit.B404
 from collections import OrderedDict
 
 from PySide6.QtCore import QObject, QRect, Qt, QThreadPool, Signal

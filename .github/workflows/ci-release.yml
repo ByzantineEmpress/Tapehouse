@@ -1,0 +1,249 @@
+name: CI and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Version tag to stamp on built artifacts (e.g. v1.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  semgrep:
+    name: Semgrep security scan
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep scan
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+          semgrep scan \
+            --config p/python \
+            --config p/security-audit \
+            --config p/secrets \
+            --disable-version-check \
+            --error \
+            --exclude .venv \
+            --exclude scratch \
+            --exclude tools \
+            --exclude build \
+            --exclude dist \
+            .
+
+  test:
+    name: Lint and unit tests
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install FFmpeg essentials (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\ffmpeg-release-essentials.zip"
+          $shaUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"
+          $expected = (Invoke-RestMethod -Uri $shaUrl).Trim().Split()[0].ToLowerInvariant()
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "FFmpeg SHA-256 mismatch: expected $expected, got $actual"
+          }
+          $dest = "$env:RUNNER_TEMP\ffmpeg"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bin = (Get-ChildItem -Path $dest -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1).DirectoryName
+          if (-not $bin) { throw "ffmpeg.exe not found in archive" }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-ai.txt ruff
+
+      - name: Run Ruff lint
+        run: ruff check .
+
+      - name: Run unit tests
+        run: python -m unittest -v
+
+  build:
+    name: Build portable and installer
+    runs-on: windows-latest
+    needs: [semgrep, test]
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Determine version tag
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.release_tag }}") {
+            $tag = "${{ inputs.release_tag }}"
+          } else {
+            $v = python -c "import engine; print(engine.VERSION)"
+            $tag = "v$v"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building version tag: $tag"
+
+      - name: Install FFmpeg essentials (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\ffmpeg-release-essentials.zip"
+          $shaUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"
+          $expected = (Invoke-RestMethod -Uri $shaUrl).Trim().Split()[0].ToLowerInvariant()
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "FFmpeg SHA-256 mismatch: expected $expected, got $actual"
+          }
+          $dest = "$env:RUNNER_TEMP\ffmpeg"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bin = (Get-ChildItem -Path $dest -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1).DirectoryName
+          if (-not $bin) { throw "ffmpeg.exe not found in archive" }
+          "FFMPEG_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $paths = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          if (-not ($paths | Where-Object { Test-Path $_ })) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Install Python and build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-ai.txt -r requirements-build.txt
+
+      - name: Build portable ZIP and Windows installer
+        run: python release/build.py --version "${{ steps.ver.outputs.tag }}" --ffmpeg-dir "$env:FFMPEG_BIN"
+        shell: pwsh
+
+      - name: Smoke-test portable ZIP and installer
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $portableDir = "$env:RUNNER_TEMP\tapehouse-portable"
+          Expand-Archive -Path "dist\Tapehouse-$tag-portable-win64.zip" -DestinationPath $portableDir -Force
+          $portableReport = & "$portableDir\Tapehouse\Tapehouse.exe" --self-test | ConvertFrom-Json
+          if (-not $portableReport.ok -or -not $portableReport.portable) {
+            throw "Portable self-test failed: $($portableReport | ConvertTo-Json -Compress)"
+          }
+          if ($portableReport.data_dir -ne "$portableDir\Tapehouse") {
+            throw "Portable data_dir mismatch: $($portableReport.data_dir)"
+          }
+
+          $installDir = "$env:RUNNER_TEMP\tapehouse-installed"
+          $setup = (Resolve-Path "dist\Tapehouse-$tag-setup-win64.exe").Path
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/CURRENTUSER", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait
+          $shortcut = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Tapehouse.lnk"
+          if (-not (Test-Path $shortcut)) {
+            throw "Start Menu shortcut missing after install: $shortcut"
+          }
+          $installedReport = & "$installDir\Tapehouse.exe" --self-test | ConvertFrom-Json
+          if (-not $installedReport.ok -or $installedReport.portable) {
+            throw "Installed self-test failed: $($installedReport | ConvertTo-Json -Compress)"
+          }
+          Start-Process -FilePath "$installDir\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tapehouse-release
+          if-no-files-found: error
+          path: |
+            dist/Tapehouse-*-portable-win64.zip
+            dist/Tapehouse-*-setup-win64.exe
+            dist/SHA256SUMS.txt
+            dist/release-manifest.json
+
+  release:
+    name: Sign and publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: tapehouse-release
+          path: dist
+
+      - name: Verify SHA-256 checksums
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install cryptography for Ed25519 signing
+        run: pip install "cryptography>=44,<48"
+
+      - name: Sign and verify release manifest
+        env:
+          TAPEHOUSE_SIGNING_KEY: ${{ secrets.TAPEHOUSE_SIGNING_KEY }}
+        run: python release/build.py --sign-manifest dist/release-manifest.json
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 1
+          fi
+          gh release create "$TAG" \
+            "dist/Tapehouse-${TAG}-portable-win64.zip" \
+            "dist/Tapehouse-${TAG}-setup-win64.exe" \
+            "dist/SHA256SUMS.txt" \
+            "dist/release-manifest.json" \
+            "dist/release-manifest.json.sig" \
+            --title "Tapehouse ${TAG}" \
+            --verify-tag \
+            --generate-notes

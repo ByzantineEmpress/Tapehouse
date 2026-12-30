@@ -1,5 +1,5 @@
 import json
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import tempfile
 import threading
 import unittest

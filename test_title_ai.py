@@ -84,6 +84,8 @@ class TitleTests(unittest.TestCase):
             while dialog.stop is not None:
                 app.processEvents()
                 self.assertLess(time.monotonic(), deadline)
+                # Yield to the Qt event loop while analysis runs.
+                # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep
                 time.sleep(0.01)
 
         suggestion = {

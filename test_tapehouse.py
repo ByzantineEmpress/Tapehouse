@@ -1,6 +1,6 @@
 import itertools
 import os
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import tempfile
 import threading
 import time
@@ -243,12 +243,56 @@ class TapeTests(unittest.TestCase):
             {
                 "job_id": "abc",
                 "state": "paused",
-                "options": {"upscaler": e.UPSCALERS[1], "detail_boost": "Balanced"},
+                "options": {
+                    "denoiser": e.DENOISERS[1],
+                    "upscaler": e.UPSCALERS[1],
+                    "detail_boost": "Balanced",
+                },
                 "clips_state": [{"index": 0, "total_frames": 100, "completed_frames": 50}],
             }
         )
+        self.assertEqual(summary["denoiser"], e.DENOISERS[1])
         self.assertEqual(summary["upscaler"], e.UPSCALERS[1])
         self.assertEqual(summary["detail_boost"], "Balanced")
+        self.assertEqual(set(e.DENOISERS), set(restore.DENOISER_SPECS))
+        self.assertEqual(e.Settings().denoiser, e.DENOISERS[0])
+
+    def test_luma_detail_conversion_and_guards(self):
+        rng = np.random.default_rng(7)
+        raw = rng.random((1, 24, 32), dtype=np.float32).astype(np.float16)
+        ref = np.clip(raw[0].astype(np.float32) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        self.assertTrue(np.array_equal(restore.detail_luma(raw, (32, 24)), ref))
+        resized = restore.detail_luma(raw, (16, 12))
+        self.assertEqual(resized.shape, (12, 16))
+        bad = raw.copy()
+        bad[0, 3, 4] = np.float16("nan")
+        with self.assertRaises(RuntimeError):
+            restore.detail_luma(bad, (32, 24))
+        bad_inf = raw.copy()
+        bad_inf[0, 1, 2] = np.float16("inf")
+        with self.assertRaises(RuntimeError):
+            restore.detail_luma(bad_inf, (32, 24))
+        self.assertIn("ArtCNN C4F32 (ultra-fast)", restore.LUMA_UPSCALERS)
+        seen = []
+
+        class FakeNet:
+            def run(self, _outputs, inputs):
+                seen.append(inputs["input"].shape)
+                seen.append(float(inputs["input"].min()))
+                return [np.full((1, 1, inputs["input"].shape[2] * 2, inputs["input"].shape[3] * 2), 0.5, np.float16)]
+
+        booster = restore.DetailBooster(
+            256, 192, 256, 192, 0.38, "ArtCNN C4F32 (ultra-fast)",
+            compile_net=lambda path, shape: (seen.append((path.name, shape)), FakeNet())[1],
+        )
+        # TV-range black (Y=16) must reach the luma upscaler as full-range black (0.0), not 16/255.
+        y = np.full((192, 256), 16, np.uint8)
+        uv = np.full((96, 128), 128, np.uint8)
+        out = booster(y, uv, uv)
+        self.assertEqual(len(out), 256 * 192 * 3 // 2)
+        self.assertEqual(seen[0], ("artcnn-c4f32-fp16.onnx", (1, 1, 96, 128)))
+        self.assertEqual(seen[1], (1, 1, 96, 128))
+        self.assertEqual(seen[2], 0.0)
 
     def test_clip_restoration_badges_and_tracking(self):
         legacy_data = {
@@ -349,8 +393,8 @@ class TapeTests(unittest.TestCase):
                     "-i",
                     (
                         "color=red:s=320x180:r=50:d=6,"
-                        "drawbox=c=green:t=fill:enable='between(t,2,3.99)',"
-                        "drawbox=c=blue:t=fill:enable='gte(t,4)'"
+                        + "drawbox=c=green:t=fill:enable='between(t,2,3.99)',"
+                        + "drawbox=c=blue:t=fill:enable='gte(t,4)'"
                     ),
                     "-f",
                     "lavfi",
@@ -929,6 +973,8 @@ class TapeTests(unittest.TestCase):
                 qt.processEvents()
                 self.assertLess(time.monotonic(), end)
                 self.assertFalse(errors, errors)
+                # Yield to the Qt event loop while the UI test waits.
+                # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep
                 time.sleep(0.025)
 
         with (

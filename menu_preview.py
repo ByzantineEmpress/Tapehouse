@@ -1,6 +1,6 @@
 """Interactive Blu-ray editor and preview. The author uses the same pages and actions."""
 
-import subprocess
+import subprocess  # nosemgrep: gitlab.bandit.B404
 import threading
 from pathlib import Path
 

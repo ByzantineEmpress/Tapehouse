@@ -4,6 +4,15 @@ Capture VHS on a Windows PC, restore an existing recording, or build an archive 
 
 ## Get started
 
+Download the latest release from [GitHub Releases](https://github.com/ByzantineEmpress/Tapehouse/releases):
+
+- **Installed (`Tapehouse-<version>-setup-win64.exe`)** — Installs per-user (no admin prompt needed) with a Start Menu shortcut so Windows Search finds **Tapehouse**, optional Desktop shortcut, clean uninstall in Windows Apps, and built-in **Updates** checking. Optional AI models and SSH worker config live in `%LOCALAPPDATA%\Tapehouse`. Updates only install from `ByzantineEmpress/Tapehouse` after verifying an offline pinned Ed25519 signature, exact file size, and SHA-256 checksum (with downgrade protection).
+- **Portable (`Tapehouse-<version>-portable-win64.zip`)** — Extract anywhere writable and double-click **Tapehouse.exe** to run with nothing installed. Keep `portable.txt` next to `Tapehouse.exe` so settings (`Tapehouse.ini`), optional AI models (`tools/`), and `tapehouse.local.json` stay inside the folder. Delete the folder to remove the app.
+
+Both downloads bundle FFmpeg and DirectML runtime support, so Python and separate FFmpeg installation are not required.
+
+### Run from source
+
 1. [Download Tapehouse for Windows](https://github.com/ByzantineEmpress/Tapehouse/archive/refs/heads/main.zip). Choose **Extract All** and open the extracted folder.
 2. Double-click **Tapehouse.cmd**. On a 64-bit Windows PC with WinGet, the launcher offers to install missing FFmpeg or Python packages. After each installation, open **Tapehouse.cmd** again. The first setup needs internet access and creates a shortcut in the folder.
 3. Choose a starting point below. Your library starts in **Videos\Tapehouse**. Click the free-space indicator to change the folder.
@@ -144,8 +153,10 @@ Use this option to move picture restoration to another Linux machine or VM. The 
 
 1. Set up OpenSSH key access and verify the host identity. Install `uv`, FFmpeg and ffprobe on the Linux host. For AI, first install the models on Windows. OpenVINO uses the first available GPU or falls back to its CPU device if no GPU is listed. Set `openvino_device` to a specific available device such as `CPU` or `GPU.0` to override this.
 2. Copy `tapehouse.local.example.json` to `tapehouse.local.json`, set `ssh_host` to your SSH alias or `user@host`, and restart Tapehouse. Existing `b70_host` settings still work. Git ignores this local file.
-3. From PowerShell in the project folder, run `.venv\Scripts\python.exe b70.py install` with no active jobs. **Repeat after updating the worker code or models.** Select **SSH worker** in the header before recording or restoring. To switch processors, pause, wait for a checkpoint, change processor and resume from Library.
-4. For speech-assisted titles, install `curl` on the worker and run `.venv\Scripts\python.exe title_ai.py install` from Windows. The helper downloads its speech model separately. Run a vision server on the worker's loopback interface at `vision_port` (default 8080) with `/props`, `/v1/models` and `/v1/chat/completions` enabled.
+3. From PowerShell in the project folder, run `.venv\Scripts\python.exe b70.py install` with no active jobs. Repeat for model or dependency changes. Select **SSH worker** in the header before recording or restoring. To switch processors, pause, wait for a checkpoint, change processor and resume from Library.
+4. For speech-assisted titles, make sure the worker has `curl` and `flock` (from util-linux). Run `.venv\Scripts\python.exe title_ai.py install` from Windows. The helper downloads its speech model separately. Run a vision server on the worker's loopback interface at `vision_port` (default 8080) with `/props`, `/v1/models` and `/v1/chat/completions` enabled.
+
+Before starting or resuming a restoration or preview, Tapehouse checks the installed worker code. If the versions differ, it automatically syncs the Python files from this PC over SSH and verifies them before sending frames. If another restoration or title analysis is using the worker, Tapehouse leaves the code alone. Retry when the worker is idle.
 
 ## Local setup and tests
 

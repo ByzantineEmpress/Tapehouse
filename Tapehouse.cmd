@@ -6,7 +6,7 @@ where ffmpeg.exe >nul 2>&1 || goto media
 where ffprobe.exe >nul 2>&1 || goto media
 if not exist ".venv\Scripts\pythonw.exe" goto install
 if not exist ".venv\Lib\site-packages\bdmvkit\igs.py" goto install
-if not exist ".venv\Lib\site-packages\PIL\Image.py" goto install
+if not exist ".venv\Lib\site-packages\cv2\__init__.py" goto install
 if not exist ".venv\Lib\site-packages\PySide6\QtMultimedia.pyd" goto install
 goto run
 :install

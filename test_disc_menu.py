@@ -1,4 +1,4 @@
-import subprocess
+import subprocess  # nosemgrep: gitlab.bandit.B404
 import tempfile
 import threading
 import unittest

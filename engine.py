@@ -5,7 +5,8 @@ import math
 import os
 import re
 import shutil
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
+import sys
 import tempfile
 import threading
 import time
@@ -16,10 +17,57 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
+import numpy as np
+
+VERSION = "1.0.0"
+APP_ID = "ByzantineEmpress.Tapehouse"
+
+
+def is_frozen():
+    return bool(getattr(sys, "frozen", False))
+
+
+def resource_dir():
+    """Read-only app directory holding bundled assets (theme, scripts, icons)."""
+    if is_frozen():
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    return Path(__file__).resolve().parent
+
+
+def app_dir():
+    """Directory containing Tapehouse.exe when frozen, or the source checkout."""
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def is_portable():
+    """Portable builds ship a portable.txt marker beside Tapehouse.exe."""
+    return is_frozen() and (app_dir() / "portable.txt").is_file()
+
+
+def data_dir():
+    """Writable directory for optional AI models, SSH config, and caches."""
+    if not is_frozen() or is_portable():
+        return app_dir()
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    return base / "Tapehouse"
+
+
+def portable_settings_path():
+    """Store settings beside the exe in portable mode; use OS prefs otherwise."""
+    return DATA_DIR / "Tapehouse.ini" if is_portable() else None
+
+
 HIDDEN = getattr(sp, "CREATE_NO_WINDOW", 0)
-TOOLS = Path(__file__).resolve().parent / "tools"
-if os.name == "nt" and (TOOLS / "ffmpeg.exe").is_file() and (TOOLS / "ffprobe.exe").is_file():
-    os.environ["PATH"] = str(TOOLS) + os.pathsep + os.environ.get("PATH", "")
+APP_DIR = resource_dir()
+DATA_DIR = data_dir()
+TOOLS = DATA_DIR / "tools"
+BUNDLED_TOOLS = APP_DIR / "tools"
+if os.name == "nt":
+    for _dir in dict.fromkeys((BUNDLED_TOOLS, TOOLS)):
+        if (_dir / "ffmpeg.exe").is_file() and (_dir / "ffprobe.exe").is_file():
+            os.environ["PATH"] = str(_dir) + os.pathsep + os.environ.get("PATH", "")
 DEMO = "Demo tape • simulated signal"
 WIDTH, HEIGHT, RATE = 640, 360, 5
 AUTO = "Automatic · device default"
@@ -58,6 +106,7 @@ SIZES = {"Compact": (3, 4, 6), "Balanced": (4, 6, 9), "High quality": (6, 9, 14)
 RESTORE = ["AI restoration", "Fast restoration", "No picture filters"]
 RESTORE_PIPELINE = "v5"
 STRENGTHS = ["Light", "Balanced", "Heavy"]
+DENOISERS = ["DRUNet (default)", "FFDNet (fast)"]
 DETAIL_BOOST = {"Off": 0.0, "Subtle": 0.25, "Balanced": 0.38, "Strong": 0.62}
 UPSCALERS = [
     "Real-ESRGAN (fast)",
@@ -65,6 +114,8 @@ UPSCALERS = [
     "UltraSharp (crisp edges)",
     "Remacri (soft photo)",
     "VHS2HD (tape cleanup)",
+    "SPAN x2 (fast, natural)",
+    "ArtCNN C4F32 (ultra-fast)",
 ]
 HISS = {"Gentle": 6, "Moderate": 9, "Off": 0}
 
@@ -114,6 +165,7 @@ class Settings:
     quality: str = "Balanced"
     restoration: str = RESTORE[1]
     strength: str = "Balanced"
+    denoiser: str = DENOISERS[0]
     detail_boost: str = "Balanced"
     upscaler: str = UPSCALERS[0]
     auto_levels: bool = True
@@ -239,12 +291,31 @@ def load(folder):
     return json.loads((folder / "tape.json").read_text(encoding="utf8"))
 
 
-def media_info(path, *, require_audio=True):
-    raw = sp.check_output(
+def media_key(path):
+    """Invalidate in-memory media caches on replacement or edits, even at the same size."""
+    path = Path(path).absolute()
+    st = path.stat()
+    return path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _probe_media(path, timeout=None):
+    return sp.check_output(
         ["ffprobe", "-v", "error", "-of", "json", "-show_format", "-show_streams", str(path)],
         creationflags=HIDDEN,
         stderr=sp.PIPE,
+        timeout=timeout,
     )
+
+
+@lru_cache(maxsize=64)
+def _source_probe(key, timeout):
+    # Cache bytes, never a caller's mutable dictionaries.
+    return _probe_media(key[0], timeout)
+
+
+def media_info(path, *, require_audio=True, reuse=False, timeout=None):
+    # New outputs and resume verification always get a fresh probe by default.
+    raw = _source_probe(media_key(path), timeout) if reuse else _probe_media(path, timeout)
     data = json.loads(raw)
     kinds = {s["codec_type"] for s in data["streams"]}
     if "video" not in kinds or (require_audio and "audio" not in kinds):
@@ -252,8 +323,13 @@ def media_info(path, *, require_audio=True):
     return data
 
 
-def probe(path):
-    return float(media_info(path)["format"]["duration"])
+def video_stream(path, *, timeout=None):
+    data = media_info(path, require_audio=False, reuse=True, timeout=timeout)
+    return next(s for s in data["streams"] if s["codec_type"] == "video")
+
+
+def probe(path, *, reuse=False):
+    return float(media_info(path, reuse=reuse)["format"]["duration"])
 
 
 def video_mode(stream):
@@ -316,15 +392,17 @@ def import_recording(source, root, settings, stop, emit):
 
 def blue(frame):
     # Exclude pillarboxing, tracking noise at the edges and occasional VCR text.
-    offsets = (
-        3 * (y * WIDTH + x) for y in range(54, HEIGHT - 54, 13) for x in range(128, WIDTH - 128, 17)
-    )
-    samples = [frame[i : i + 3] for i in offsets]
-    pixels = [(r, g, b) for r, g, b in samples if b > 70 and b > r + 45 and b > g + 35]
-    if len(pixels) < len(samples) * 0.93:
+    samples = np.frombuffer(frame, np.uint8).reshape(HEIGHT, WIDTH, 3)[
+        54 : HEIGHT - 54 : 13, 128 : WIDTH - 128 : 17
+    ].reshape(-1, 3)
+    # Widen before subtraction to keep byte comparisons from wrapping around.
+    r, g, b = samples.T.astype(np.int16)
+    blue_mask = (b > 70) & (b - r > 45) & (b - g > 35)
+    if np.count_nonzero(blue_mask) < len(samples) * 0.93:
         return False
-    avg = [sum(ch) / len(pixels) for ch in zip(*pixels)]
-    return sum(max(abs(p[k] - avg[k]) for k in range(3)) < 22 for p in pixels) >= len(samples) * 0.90
+    pixels = samples[blue_mask]
+    close = np.abs(pixels - pixels.mean(axis=0)) < 22
+    return np.count_nonzero(close.all(axis=1)) >= len(samples) * 0.90
 
 
 class Breaks:
@@ -696,6 +774,7 @@ def job_summary(job):
         "kind": job.get("kind", "all"),
         "restoration": opts.get("restoration", RESTORE[0]),
         "strength": opts.get("strength", "Balanced"),
+        "denoiser": opts.get("denoiser", DENOISERS[0]),
         "detail_boost": opts.get("detail_boost", "Off"),
         "upscaler": opts.get("upscaler", UPSCALERS[0]),
     }
@@ -785,7 +864,7 @@ def _build_job(
 ):
     from restoration import expected_frames, source_fingerprint
 
-    src = source_fingerprint(original)
+    src = source_fingerprint(original, reuse=True)
     job_id = uuid4().hex[:8]
     dest_name = "Clean-" + uuid4().hex[:8]
     job_dir = folder / f"RestoreJob-{job_id}"
@@ -832,6 +911,7 @@ def _build_job(
             for key in (
                 "restoration",
                 "strength",
+                "denoiser",
                 "detail_boost",
                 "upscaler",
                 "auto_levels",
@@ -887,6 +967,7 @@ def clean(
         options = {
             "restoration": RESTORE[0],
             "strength": "Balanced",
+            "denoiser": DENOISERS[0],
             "detail_boost": "Balanced",
             "upscaler": UPSCALERS[0],
             "auto_levels": True,
@@ -898,7 +979,7 @@ def clean(
             "use_vm": use_vm,
             "encoder": encoder,
         }
-        duration = probe(original)
+        duration = probe(original, reuse=True)
         start = max(0, min(float(sample), duration - 0.5))
         target = folder / ("Preview-" + uuid4().hex[:8] + ".mp4")
 
@@ -925,6 +1006,7 @@ def clean(
         options = {
             "restoration": RESTORE[0],
             "strength": "Balanced",
+            "denoiser": DENOISERS[0],
             "detail_boost": "Off",
             "upscaler": UPSCALERS[0],
             "auto_levels": False,
@@ -946,6 +1028,7 @@ def clean(
         options = {
             "restoration": RESTORE[0],
             "strength": "Balanced",
+            "denoiser": DENOISERS[0],
             "detail_boost": "Balanced",
             "upscaler": UPSCALERS[0],
             "auto_levels": True,
@@ -955,7 +1038,7 @@ def clean(
             **data,
             **(settings or {}),
         }
-        duration = probe(original)
+        duration = probe(original, reuse=True)
         if clip_indices is not None:
             ranges = data.get("cleaned_ranges") or []
             existing_cleaned = list(data.get("cleaned") or [])
@@ -1010,8 +1093,12 @@ def clean(
     states = job["clips_state"]
     total_frames = max(1, sum(max(1, int(s.get("total_frames") or 1)) for s in states))
 
+    done_before = 0
     try:
         for state in states:
+            this_total = max(1, int(state.get("total_frames") or 1))
+            prior_frames = done_before
+            done_before += this_total
             target = folder / state["target"]
             if state.get("status") == "done" and target.is_file():
                 try:
@@ -1039,15 +1126,11 @@ def clean(
                 label = f"Clip {clip_index + 1} of {len(data.get('cleaned_ranges') or [1])}"
             else:
                 label = f"Clip {pos} of {count_total}"
-            done_before = sum(
-                int(s.get("total_frames") or 0) for s in states if s["index"] < pos
-            )
-            this_total = max(1, int(state.get("total_frames") or 1))
 
             def report(
                 payload,
                 label=label,
-                done_before=done_before,
+                done_before=prior_frames,
                 this_total=this_total,
                 count_total=count_total,
             ):
@@ -1109,6 +1192,7 @@ def clean(
     save_keys = (
         "restoration",
         "strength",
+        "denoiser",
         "detail_boost",
         "upscaler",
         "auto_levels",
@@ -1169,6 +1253,7 @@ def clip_restoration_info(data, rel_path):
             "legacy": True,
             "restoration": data.get("restoration", ""),
             "strength": data.get("strength", ""),
+            "denoiser": data.get("denoiser", ""),
             "detail_boost": data.get("detail_boost", ""),
             "upscaler": data.get("upscaler", ""),
             "auto_levels": data.get("auto_levels", False),

@@ -2,7 +2,8 @@
 
 import hashlib
 import shutil
-import subprocess as sp
+import struct
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import sys
 import venv
 from pathlib import Path
@@ -11,6 +12,18 @@ ROOT = Path(__file__).resolve().parent
 ENV = ROOT / ".venv"
 BIN = ENV / "Scripts"
 TOOLS = ROOT / "tools"
+
+
+def is_frozen():
+    return bool(getattr(sys, "frozen", False))
+
+
+def target_tools_dir():
+    if is_frozen():
+        import engine
+
+        return engine.TOOLS
+    return TOOLS
 MODEL_URL = "https://github.com/AmusementClub/vs-mlrt/releases/download/model-20211209/dpir_v3.7z"
 MODEL_SHA = "36efca77d215e8281140c94f22e0d461d2db368ebe0919ccde652bc10160e1f9"
 DETAIL_URL = "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx"
@@ -47,7 +60,7 @@ def download_model(url, destination):
     """Only fetch the pinned model sources, including HTTPS-only redirects."""
     if url not in {MODEL_URL, DETAIL_URL, *(item[1] for item in EXTRA_UPSCALERS)}:
         raise ValueError("Unknown model source.")
-    sp.check_call(
+    sp.check_call(  # nosemgrep: gitlab.bandit.B603
         [
             "curl.exe",
             "--disable",
@@ -65,24 +78,28 @@ def download_model(url, destination):
     )
 
 
-def prepare_model():
+def prepare_model(tools=None):
     """Convert only the DRUNet convolution weights and tensor types to half precision."""
     import numpy as np
     import onnx
 
-    raw = TOOLS / "drunet_gray.onnx"
+    tools = Path(tools) if tools is not None else target_tools_dir()
+    tools.mkdir(parents=True, exist_ok=True)
+    raw = tools / "drunet_gray.onnx"
     if not raw.exists():
         seven = Path(shutil.which("7z") or "C:/Program Files/7-Zip/7z.exe")
         if not seven.is_file():
             raise RuntimeError("Install 7-Zip to extract the local AI model.")
-        archive = TOOLS / "dpir_v3.7z"
+        archive = tools / "dpir_v3.7z"
         download_model(MODEL_URL, archive)
         if (
             hashlib.sha256(archive.read_bytes()).hexdigest()
             != "010d267c9f6321d2aa4b88d9c99c01db12c215ef708a50385beb8e49cce38445"
         ):
             raise RuntimeError("Unexpected model package checksum.")
-        sp.check_call([str(seven), "e", "-o" + str(TOOLS), str(archive), "-ir!drunet_gray.onnx"])
+        sp.check_call(  # nosemgrep: gitlab.bandit.B603
+            [str(seven), "e", "-o" + str(tools), str(archive), "-ir!drunet_gray.onnx"]
+        )
         archive.unlink()
     if hashlib.sha256(raw.read_bytes()).hexdigest() != MODEL_SHA:
         raise RuntimeError("Unexpected DRUNet model checksum.")
@@ -95,15 +112,17 @@ def prepare_model():
         for i, key in [(0, "batch"), (2, "height"), (3, "width")]:
             port.type.tensor_type.shape.dim[i].dim_param = key
     onnx.checker.check_model(net)
-    onnx.save(net, TOOLS / "drunet-fp16.onnx")
+    onnx.save(net, tools / "drunet-fp16.onnx")
 
 
-def prepare_detail_model():
+def prepare_detail_model(tools=None):
     """Download and convert realesr-general-x4v3 to half precision for DirectML."""
     import onnx
     from onnxconverter_common import float16
 
-    raw = TOOLS / "realesr-general-x4v3.onnx"
+    tools = Path(tools) if tools is not None else target_tools_dir()
+    tools.mkdir(parents=True, exist_ok=True)
+    raw = tools / "realesr-general-x4v3.onnx"
     if not raw.exists():
         tmp = raw.with_suffix(".download")
         download_model(DETAIL_URL, tmp)
@@ -114,22 +133,24 @@ def prepare_detail_model():
     net = onnx.load(raw)
     half = float16.convert_float_to_float16(net, keep_io_types=False)
     onnx.checker.check_model(half)
-    onnx.save(half, TOOLS / "realesr-general-x4v3-fp16.onnx")
+    onnx.save(half, tools / "realesr-general-x4v3-fp16.onnx")
     raw.unlink(missing_ok=True)
 
 
-def prepare_upscalers(only=None):
+def prepare_upscalers(only=None, tools=None):
     """Download and verify optional OpenModelDB FP16 ONNX upscalers for DirectML."""
     import onnx
     from onnxconverter_common import float16
 
+    tools = Path(tools) if tools is not None else target_tools_dir()
+    tools.mkdir(parents=True, exist_ok=True)
     for out_name, url, sha, convert_fp16 in EXTRA_UPSCALERS:
         if only and out_name != only:
             continue
-        target = TOOLS / out_name
+        target = tools / out_name
         if target.exists():
             continue
-        tmp = TOOLS / (out_name + ".download")
+        tmp = tools / (out_name + ".download")
         download_model(url, tmp)
         if hashlib.sha256(tmp.read_bytes()).hexdigest() != sha:
             tmp.unlink(missing_ok=True)
@@ -149,15 +170,54 @@ def prepare_upscalers(only=None):
         tmp.replace(target)
 
 
+def write_ico(destination, sizes=(16, 24, 32, 48, 64, 128, 256)):
+    """Render a crisp multi-resolution Windows ICO using PNG frames via Qt."""
+    from PySide6.QtCore import QBuffer, QIODevice, Qt
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtSvg import QSvgRenderer
+
+    from art import CORAL, PATHS
+
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<rect width="24" height="24" rx="5" fill="#16181b"/>'
+        f'<path d="{PATHS["tape"]}" fill="none" stroke="{CORAL}" stroke-width="1.65" '
+        'stroke-linecap="round" stroke-linejoin="round" transform="translate(2.4 2.4) scale(0.8)"/>'
+        "</svg>"
+    ).encode()
+    renderer = QSvgRenderer(svg)
+    frames = []
+    for size in sizes:
+        image = QImage(size, size, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        painter = QPainter(image)
+        renderer.render(painter)
+        painter.end()
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        image.save(buf, "PNG")
+        frames.append((size, bytes(buf.data())))
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    header = struct.pack("<HHH", 0, 1, len(frames))
+    offset = 6 + 16 * len(frames)
+    entries = []
+    payload = bytearray()
+    for size, data in frames:
+        dim = 0 if size >= 256 else size
+        entries.append(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset))
+        payload.extend(data)
+        offset += len(data)
+    destination.write_bytes(header + b"".join(entries) + bytes(payload))
+
+
 def shortcut():
     from PySide6.QtWidgets import QApplication
     from win32com.client import Dispatch
 
-    from art import CORAL, icon
-
     _app = QApplication([])
     logo = TOOLS / "Tapehouse.ico"
-    icon("tape", CORAL).pixmap(48, 48).save(str(logo))
+    write_ico(logo)
     link = Dispatch("WScript.Shell").CreateShortcut(str(ROOT / "Tapehouse.lnk"))
     link.TargetPath = str(BIN / "pythonw.exe")
     link.Arguments = '"' + str(ROOT / "app.py") + '"'
@@ -176,7 +236,7 @@ def setup():
             )
     if not (BIN / "python.exe").exists():
         venv.create(ENV, with_pip=True)
-    sp.check_call(
+    sp.check_call(  # nosemgrep: gitlab.bandit.B603
         [
             str(BIN / "python.exe"),
             "-m",
@@ -187,46 +247,54 @@ def setup():
         ]
     )
     TOOLS.mkdir(exist_ok=True)
-    sp.check_call([str(BIN / "python.exe"), __file__, "shortcut"])
+    sp.check_call(  # nosemgrep: gitlab.bandit.B603
+        [str(BIN / "python.exe"), __file__, "shortcut"]
+    )
 
 
-def install_ai():
+def install_ai(tools=None):
     """Run inside Tapehouse's environment. Keep optional neural models out of core setup."""
-    TOOLS.mkdir(exist_ok=True)
-    if not (TOOLS / "drunet_gray.onnx").exists() and not (
+    tools = Path(tools) if tools is not None else target_tools_dir()
+    tools.mkdir(parents=True, exist_ok=True)
+    if not (tools / "drunet_gray.onnx").exists() and not (
         shutil.which("7z") or Path("C:/Program Files/7-Zip/7z.exe").is_file()
     ):
         raise RuntimeError("Install 7-Zip, then try again. Fast restoration works without it.")
-    sp.check_call(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "-r",
-            str(ROOT / "requirements-ai.txt"),
-        ]
-    )
-    if not (TOOLS / "drunet-fp16.onnx").is_file():
+    if not is_frozen():
+        sp.check_call(  # nosemgrep: gitlab.bandit.B603
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-r",
+                str(ROOT / "requirements-ai.txt"),
+            ]
+        )
+    if not (tools / "drunet-fp16.onnx").is_file():
         print("Preparing the DRUNet denoiser…", flush=True)
-        prepare_model()
-    if not (TOOLS / "realesr-general-x4v3-fp16.onnx").is_file():
+        prepare_model(tools)
+    if not (tools / "realesr-general-x4v3-fp16.onnx").is_file():
         print("Preparing Real-ESRGAN…", flush=True)
-        prepare_detail_model()
+        prepare_detail_model(tools)
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["ai"]:
+def run_cli(args):
+    if args == ["ai"]:
         install_ai()
-    elif sys.argv[1:] == ["shortcut"]:
+    elif args == ["shortcut"]:
         shortcut()
-    elif sys.argv[1:] == ["model"]:
+    elif args == ["model"]:
         prepare_model()
-    elif sys.argv[1:] == ["detail"]:
+    elif args == ["detail"]:
         prepare_detail_model()
-    elif sys.argv[1:] == ["upscalers"]:
+    elif args == ["upscalers"]:
         prepare_upscalers()
-    elif sys.argv[1:] == ["vhs2hd"]:
+    elif args == ["vhs2hd"]:
         prepare_upscalers("vhs2hd-fp16.onnx")
     else:
         setup()
+
+
+if __name__ == "__main__":
+    run_cli(sys.argv[1:])

@@ -186,14 +186,19 @@ def run(pictures_only=False):
     emit(result=suggest(model, header, lines))
 
 
-if __name__ == "__main__":
+def main(args=None):
+    args = sys.argv[1:] if args is None else list(args)
     try:
-        if sys.argv[1:2] == ["pictures"]:
-            os.environ["TAPEHOUSE_VISION_PORT"] = str(int(sys.argv[2]))
+        if args[:1] == ["pictures"]:
+            os.environ["TAPEHOUSE_VISION_PORT"] = str(int(args[1]))
             run(pictures_only=True)
         else:
             run()
-    except ValueError as exc:
+    except (ValueError, IndexError) as exc:
         emit(error=str(exc))
     except (OSError, ImportError, RuntimeError, KeyError, http.client.HTTPException):
         emit(error="Title analysis failed. Check your local vision server and selected model.")
+
+
+if __name__ == "__main__":
+    main()

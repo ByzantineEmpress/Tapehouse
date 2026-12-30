@@ -3,7 +3,8 @@
 import base64
 import json
 import math
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
@@ -112,25 +113,8 @@ class ClipFrames:
     @classmethod
     def probe(cls, path):
         # Tapehouse restores to CFR MP4. The container average can include edit-list padding.
-        raw = sp.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=r_frame_rate,nb_frames",
-                "-of",
-                "json",
-                str(path),
-            ],
-            creationflags=engine.HIDDEN,
-            stderr=sp.PIPE,
-            timeout=10,
-        )
         try:
-            stream = json.loads(raw)["streams"][0]
+            stream = engine.video_stream(path, timeout=10)
             rate = Fraction(stream["r_frame_rate"])
             count = int(stream["nb_frames"])
             if not 0 < rate <= 240 or count < 1:
@@ -195,18 +179,31 @@ def read_still(path, seek):
     raise ValueError(f"Could not read a menu thumbnail from {path.name}.")
 
 
+@lru_cache(maxsize=48)
+def _thumbnail(key, track, number):
+    # ~32 MiB maximum. QImage copies share pixels until a caller paints on one.
+    return track.read(number)
+
+
 def thumbnails(paths, durations, stop, data, cfg, indices):
-    tracks, result = [], []
-    for path, duration, index in zip(paths, durations, indices, strict=True):
+    def load(row):
         if stop.is_set():
             raise InterruptedError("Cancelled")
+        path, duration, index = row
+        key = engine.media_key(path)
         track = ClipFrames.probe(path)
-        tracks.append(track)
         number = track.saved(cfg["clips"].get(clip_key(data, index), {}))
         if number is None:
             number = track.automatic(duration)
-        result.append(track.read(number))
-    return tracks, result
+        return track, QImage(_thumbnail(key, track, number))
+
+    rows = list(zip(paths, durations, indices, strict=True))
+    if len(rows) > 1:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(load, rows))
+    else:
+        results = list(map(load, rows))
+    return [t for t, _ in results], [image for _, image in results]
 
 
 @dataclass(frozen=True)

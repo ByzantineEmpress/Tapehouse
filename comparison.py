@@ -1,7 +1,7 @@
 """Frame-paired comparison player. No rendered proxy or temporary media files."""
 
 import queue
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import threading
 import time
 from dataclasses import dataclass
@@ -63,26 +63,9 @@ class Pair:
             self.original.parent.resolve()
         ):
             raise ValueError("Invalid cleaned clip path.")
-        rate = sp.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=r_frame_rate",
-                "-of",
-                "csv=p=0",
-                str(self.cleaned),
-            ],
-            timeout=8,
-            stderr=sp.PIPE,
-            creationflags=engine.HIDDEN,
-        )
         try:
-            fps = Fraction(rate.decode().strip())
-        except (ZeroDivisionError, ValueError) as exc:
+            fps = Fraction(engine.video_stream(self.cleaned, timeout=10)["r_frame_rate"])
+        except (KeyError, ZeroDivisionError, ValueError) as exc:
             raise ValueError("No readable video frame rate in this clip.") from exc
         if fps <= 0:
             raise ValueError("Invalid frame rate in this clip.")
@@ -143,12 +126,14 @@ def commands(pair, offset, fps):
 
 def stereo(raw, track, previous):
     """Choose a stereo pair, fading over 5 ms to avoid a click at the switch."""
+    if previous == track:
+        # Copy the two float32 channels together as an opaque eight-byte sample.
+        return np.frombuffer(raw, "V8").reshape(-1, 2)[:, track].copy().tobytes()
     both = np.frombuffer(raw, "<f4").reshape(-1, 2, 2)
     chosen = both[:, track].copy()
-    if previous != track:
-        n = min(len(chosen), RATE // 200)
-        fade = np.linspace(0, 1, n, dtype=np.float32)[:, None]
-        chosen[:n] = both[:n, previous] * (1 - fade) + chosen[:n] * fade
+    n = min(len(chosen), RATE // 200)
+    fade = np.linspace(0, 1, n, dtype=np.float32)[:, None]
+    chosen[:n] = both[:n, previous] * (1 - fade) + chosen[:n] * fade
     return chosen.tobytes()
 
 
@@ -304,6 +289,8 @@ class Comparison(QDialog):
         self.silent_since = None
         self.make_ui()
         self.select_audio(1)
+        # Semgrep's return-in-init rule misclassifies lambdas in __init__.
+        # nosemgrep: python.lang.correctness.return-in-init.return-in-init
         self.finished.connect(lambda _: self.shutdown())
         self.seek(0)
 

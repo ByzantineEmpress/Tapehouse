@@ -1,11 +1,10 @@
 """Local tape restoration. Work in YUV and preserve timing with CFR resampling at the input."""
 
 import contextlib
-import json
 import os
 import re
 import shutil
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,22 +14,27 @@ from pathlib import Path
 
 import cv2 as cv
 import numpy as np
-from scipy import signal
-from scipy.ndimage import gaussian_filter, gaussian_filter1d, maximum_filter1d
 
 import engine
 
 SAMPLE_RATE = 48000
-MODEL = Path(__file__).resolve().parent / "tools" / "drunet-fp16.onnx"
-TOOLS = Path(__file__).resolve().parent / "tools"
+TOOLS = engine.TOOLS
+MODEL = TOOLS / "drunet-fp16.onnx"
 DETAIL_MODEL = TOOLS / "realesr-general-x4v3-fp16.onnx"
+DENOISER_SPECS = {
+    "DRUNet (default)": TOOLS / "drunet-fp16.onnx",
+    "FFDNet (fast)": TOOLS / "ffdnet-fp16.onnx",
+}
 UPSCALER_SPECS = {
     "Real-ESRGAN (fast)": (TOOLS / "realesr-general-x4v3-fp16.onnx", 0.50),
     "Nomos8kSC (natural texture)": (TOOLS / "nomos8k-sc-x4-fp16.onnx", 0.375),
     "UltraSharp (crisp edges)": (TOOLS / "4x-ultrasharp-fp16.onnx", 0.375),
     "Remacri (soft photo)": (TOOLS / "4x-remacri-fp16.onnx", 0.375),
     "VHS2HD (tape cleanup)": (TOOLS / "vhs2hd-fp16.onnx", 0.50),
+    "SPAN x2 (fast, natural)": (TOOLS / "spanx2-ch48-fp16.onnx", 0.50),
+    "ArtCNN C4F32 (ultra-fast)": (TOOLS / "artcnn-c4f32-fp16.onnx", 0.50),
 }
+LUMA_UPSCALERS = {"ArtCNN C4F32 (ultra-fast)"}
 cv.setNumThreads(3)
 
 PROFILES = {
@@ -79,6 +83,19 @@ PROFILES = {
 }
 
 
+_K1_3 = np.ones((1, 3), np.uint8)
+_K1_4 = np.ones((1, 4), np.uint8)
+_K1_5 = np.ones((1, 5), np.uint8)
+_K1_6 = np.ones((1, 6), np.uint8)
+_K1_11 = np.ones((1, 11), np.uint8)
+_K1_13 = np.ones((1, 13), np.uint8)
+_K1_15 = np.ones((1, 15), np.uint8)
+_K3_1 = np.ones((3, 1), np.uint8)
+_K5_1 = np.ones((5, 1), np.uint8)
+_K7_1 = np.ones((7, 1), np.uint8)
+_STRIP = 32
+
+
 @lru_cache
 def _balance_thresholds():
     # Differences between byte samples are integers. Preserve the original float32 cutoff.
@@ -91,31 +108,53 @@ def remove_dropouts(y, thresh=12.0):
     if h < 8:
         return y
     pad = cv.copyMakeBorder(y, 3, 3, 0, 0, cv.BORDER_REPLICATE)
-    mask_all = np.zeros_like(y, dtype=np.uint8)
-    rep = y.copy()
-    for r in (1, 2, 3):
+    bt = _balance_thresholds()
+    mask_all = rep = adjacent = None
+    for r, kh, kv in ((1, _K1_4, _K3_1), (2, _K1_6, _K5_1), (3, _K1_6, _K7_1)):
         up, dn = pad[3 - r : 3 - r + h], pad[3 + r : 3 + r + h]
-        du, dd = cv.absdiff(y, up), cv.absdiff(y, dn)
-        mag = cv.min(du, dd)
-        # Both neighbors must lie on the same side and pass the edge-balance test.
-        same = (y > up) == (y > dn)
-        balanced = mag >= cv.LUT(cv.max(du, dd), _balance_thresholds())
-        candidates = same & balanced
-        spike = (candidates & (mag > (thresh + (r - 1) * 3.0))).view(np.uint8)
-        horiz = cv.morphologyEx(spike, cv.MORPH_OPEN, np.ones((1, 4 if r == 1 else 6), np.uint8))
-        thick = cv.morphologyEx(horiz, cv.MORPH_OPEN, np.ones((2 * r + 1, 1), np.uint8))
-        thin = ((horiz > 0) & (thick == 0)).astype(np.uint8)
+        # For neighbors on the same side, far - span is the nearer distance.
+        # On opposite sides span >= far, so saturated subtraction rejects the edge.
+        d_up = cv.absdiff(y, up)
+        d_dn = cv.absdiff(y, dn)
+        far = cv.max(d_up, d_dn, dst=d_up)
+        mag = cv.subtract(far, cv.absdiff(up, dn, dst=d_dn), dst=d_dn)
+        spike = cv.compare(mag, thresh + (r - 1) * 3.0, cv.CMP_GT)
+        if not cv.countNonZero(spike):
+            continue
+        balanced = cv.compare(mag, cv.LUT(far, bt), cv.CMP_GE)
+        cv.bitwise_and(spike, balanced, dst=spike)
+        if not cv.countNonZero(spike):
+            continue
+        horiz = cv.erode(spike, kh)
+        cv.dilate(horiz, kh, dst=horiz)
+        thick = cv.erode(horiz, kv)
+        cv.dilate(thick, kv, dst=thick)
+        thin = cv.subtract(horiz, thick, dst=horiz)
         if r == 1:
-            thin |= (candidates & (mag > thresh + 14.0)).view(np.uint8)
-        new_px = thin & (mask_all == 0)
+            strong = cv.compare(mag, thresh + 14.0, cv.CMP_GT)
+            cv.bitwise_and(balanced, strong, dst=strong)
+            cv.bitwise_or(thin, strong, dst=thin)
+        if not cv.countNonZero(thin):
+            continue
+        if rep is None:
+            rep = y.copy()
+            mask_all = thin.copy()
+            new_px = thin
+        else:
+            new_px = cv.subtract(thin, mask_all)
+            cv.bitwise_or(mask_all, thin, dst=mask_all)
         # A quarter-unit bias rounds half-integer averages up, even with ties-to-even.
         average = cv.addWeighted(up, 0.5, dn, 0.5, 0.25)
         if r == 1:
             adjacent = average
         cv.copyTo(average, new_px, rep)
-        mask_all |= thin
-    tail = cv.dilate(mask_all, np.ones((1, 3), np.uint8)) & (mask_all == 0)
-    cv.copyTo(adjacent, tail, rep)
+    if mask_all is None:
+        return y
+    if adjacent is None:
+        adjacent = cv.addWeighted(pad[2 : 2 + h], 0.5, pad[4 : 4 + h], 0.5, 0.25)
+    tail = cv.subtract(cv.dilate(mask_all, _K1_3), mask_all)
+    if cv.countNonZero(tail):
+        cv.copyTo(adjacent, tail, rep)
     return rep
 
 
@@ -123,18 +162,45 @@ def dehalo_mild(y, strength=0.72):
     """Suppress wide bright HDMI ringing halos next to steep edges while protecting thin bright text."""
     if strength <= 0:
         return y
-    yf = y.astype(np.float32)
-    opened = cv.dilate(cv.erode(yf, np.ones((1, 13), np.uint8)), np.ones((1, 13), np.uint8))
-    gx = np.abs(cv.Sobel(yf, cv.CV_32F, 1, 0, ksize=3))
-    ring_zone = cv.dilate((gx > 30).astype(np.uint8), np.ones((1, 15), np.uint8)).astype(np.float32)
-    edge_core = cv.dilate((gx > 65).astype(np.uint8), np.ones((1, 3), np.uint8)).astype(np.float32)
-    bright_bg = (cv.dilate(opened, np.ones((1, 15), np.uint8)) > 110).astype(np.float32)
-    zone = cv.GaussianBlur(np.clip(ring_zone - edge_core * 0.55, 0.0, 1.0) * bright_bg, (5, 1), 1.0)
-    out = yf - np.maximum(0.0, yf - opened) * (strength * zone)
-    low = cv.GaussianBlur(out, (9, 1), 1.8)
-    clamped = np.clip(out, cv.erode(low, np.ones((1, 5), np.uint8)), cv.dilate(low, np.ones((1, 5), np.uint8)))
-    out = out + (clamped - out) * (0.35 * zone)
-    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+    # Morphology is min/max on byte samples. Sobel is integral and all thresholds
+    # are below 255, so saturation of its absolute value cannot change the masks.
+    h = y.shape[0]
+    opened = cv.dilate(cv.erode(y, _K1_13), _K1_13)
+    gx = cv.convertScaleAbs(cv.Sobel(y, cv.CV_16S, 1, 0, ksize=3))
+    ring = cv.compare(cv.dilate(gx, _K1_15), 30, cv.CMP_GT)
+    core = cv.compare(cv.dilate(gx, _K1_3), 65, cv.CMP_GT)
+    bright = cv.compare(cv.dilate(opened, _K1_15), 110, cv.CMP_GT)
+    # Process strictly 1D horizontal strips inside L2 cache, skipping empty strips.
+    out_all = None
+    s32 = np.float32(strength)
+    core_val = np.float32(1) - np.float32(0.55)
+    for y0 in range(0, h, _STRIP):
+        y1 = min(h, y0 + _STRIP)
+        b = bright[y0:y1]
+        mask = cv.bitwise_and(ring[y0:y1], b)
+        if not cv.countNonZero(mask):
+            continue
+        if out_all is None:
+            out_all = y.copy()
+        cmask = cv.bitwise_and(core[y0:y1], b)
+        # Every core pixel also belongs to the wider ring.
+        zone = (mask != 0).astype(np.float32)
+        zone[cmask != 0] = core_val
+        cv.GaussianBlur(zone, (5, 1), 1.0, dst=zone)
+        ys = y[y0:y1]
+        out = s32 * zone
+        out *= cv.subtract(ys, opened[y0:y1])
+        np.subtract(ys, out, out=out)
+        low = cv.GaussianBlur(out, (9, 1), 1.8)
+        clamped = cv.max(out, cv.erode(low, _K1_5))
+        cv.min(clamped, cv.dilate(low, _K1_5), dst=clamped)
+        clamped -= out
+        zone *= 0.35
+        clamped *= zone
+        out += clamped
+        out += 0.5
+        out_all[y0:y1] = np.clip(out, 0, 255, out=out).astype(np.uint8)
+    return y if out_all is None else out_all
 
 
 def _build_luma_lut(levels):
@@ -159,9 +225,10 @@ def estimate_levels(source, start, end, edge_pct=0, h=1080):
     trim = 2 * round(h * edge_pct / 200) if edge_pct else 0
     vf = (f"crop=iw:ih-{trim}:0:0," if trim else "") + "scale=160:120,format=yuv420p"
     sz = 160 * 120 * 3 // 2
-    for t in times:
+
+    def sample(t):
         try:
-            raw = sp.check_output(
+            return sp.check_output(
                 engine.FF
                 + ["-v", "error", "-ss", f"{t:.3f}", "-i", str(source), "-frames:v", "1", "-an"]
                 + ["-vf", vf, "-f", "rawvideo", "-"],
@@ -170,7 +237,12 @@ def estimate_levels(source, start, end, edge_pct=0, h=1080):
                 timeout=8,
             )
         except (OSError, sp.SubprocessError):
-            continue
+            return b""
+
+    # Each exact seek is independent. Keep the same timestamps and sample order.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        samples = list(pool.map(sample, times))
+    for raw in samples:
         if len(raw) != sz:
             continue
         arr = np.frombuffer(raw, np.uint8)
@@ -179,9 +251,10 @@ def estimate_levels(source, start, end, edge_pct=0, h=1080):
         v = arr[160 * 120 + 80 * 60 :].reshape(60, 80)
         if u.mean() > 160 and v.mean() < 115:
             continue
-        p1s.append(float(np.percentile(y, 1)))
-        p99s.append(float(np.percentile(y, 99)))
-        p995s.append(float(np.percentile(y, 99.5)))
+        p1, p99, p995 = np.percentile(y, (1, 99, 99.5))
+        p1s.append(float(p1))
+        p99s.append(float(p99))
+        p995s.append(float(p995))
         chroma_mag = np.hypot(u.astype(np.float32) - 128.0, v.astype(np.float32) - 128.0)
         sats.append(float(chroma_mag.mean()))
         yh = y[::2, ::2]
@@ -213,47 +286,66 @@ def estimate_levels(source, start, end, edge_pct=0, h=1080):
     }
 
 
+@lru_cache(maxsize=32)
+def _level_tables(black_pull, gain, knee, wb_u, wb_v, sat):
+    y = _build_luma_lut({"black_pull": black_pull, "gain": gain, "knee": knee})
+    x = np.arange(256, dtype=np.float32)
+
+    def chroma(wb):
+        return np.clip((x + wb - 128.0) * sat + 128.0 + 0.5, 16, 240).astype(np.uint8)
+
+    return y, chroma(wb_u), chroma(wb_v)
+
+
 def apply_levels(y, u, v, levels):
     if not levels:
         return y, u, v
     if levels.get("mode") == "v4":
-        lut = _build_luma_lut(levels)
-        y_out = lut[y]
-        wb_u, wb_v, sat = levels["wb_u"], levels["wb_v"], levels["sat"]
-        u_out = np.clip(
-            (u.astype(np.float32) + wb_u - 128.0) * sat + 128.0 + 0.5, 16, 240
-        ).astype(np.uint8)
-        v_out = np.clip(
-            (v.astype(np.float32) + wb_v - 128.0) * sat + 128.0 + 0.5, 16, 240
-        ).astype(np.uint8)
-        return y_out, u_out, v_out
-    shift, gain, sat = levels["shift"], levels["gain"], levels["sat"]
-    y_out = np.clip((y.astype(np.float32) - shift) * gain + shift * 0.08 + 0.5, 16, 238).astype(
-        np.uint8
-    )
-    u_out = np.clip((u.astype(np.float32) - 128.0) * sat + 128.0 + 0.5, 16, 240).astype(np.uint8)
-    v_out = np.clip((v.astype(np.float32) - 128.0) * sat + 128.0 + 0.5, 16, 240).astype(np.uint8)
-    return y_out, u_out, v_out
+        tables = _level_tables(
+            levels["black_pull"], levels["gain"], levels["knee"],
+            levels["wb_u"], levels["wb_v"], levels["sat"],
+        )
+    else:
+        shift, gain, sat = levels["shift"], levels["gain"], levels["sat"]
+        x = np.arange(256, dtype=np.float32)
+        luma = np.clip((x - shift) * gain + shift * 0.08 + 0.5, 16, 238).astype(np.uint8)
+        chroma = np.clip((x - 128.0) * sat + 128.0 + 0.5, 16, 240).astype(np.uint8)
+        tables = luma, chroma, chroma
+    return tuple(cv.LUT(plane, table) for plane, table in zip((y, u, v), tables))
+
+
+@lru_cache(maxsize=16)
+def _sr_mix_tables(mix):
+    x = np.arange(256, dtype=np.float32)
+    return x * (1.0 - mix), x * mix
 
 
 def clamp_sr_halos(base_rgb, sr_rgb, mix):
     """Blend SR output while preventing halo amplification beside steep edges."""
-    base_y = cv.cvtColor(base_rgb, cv.COLOR_RGB2GRAY).astype(np.float32)
-    sr_y = cv.cvtColor(sr_rgb, cv.COLOR_RGB2GRAY).astype(np.float32)
-    gx = np.abs(cv.Sobel(base_y, cv.CV_32F, 1, 0, ksize=3))
-    ring = cv.dilate((gx > 25).astype(np.uint8), np.ones((1, 11), np.uint8)).astype(np.float32)
-    dy = sr_y - base_y
-    cap_hi = 2.0 + 10.0 * (1.0 - ring)
-    cap_lo = -3.0 - 10.0 * (1.0 - ring)
-    shift = (np.clip(dy, cap_lo, cap_hi) - dy) * mix
-    return np.clip(
-        base_rgb.astype(np.float32) * (1.0 - mix)
-        + sr_rgb.astype(np.float32) * mix
-        + shift[..., None]
-        + 0.5,
-        0,
-        255,
-    ).astype(np.uint8)
+    h = base_rgb.shape[0]
+    base_y = cv.cvtColor(base_rgb, cv.COLOR_RGB2GRAY)
+    sr_y = cv.cvtColor(sr_rgb, cv.COLOR_RGB2GRAY)
+    gx = cv.convertScaleAbs(cv.Sobel(base_y, cv.CV_16S, 1, 0, ksize=3))
+    ring = cv.compare(cv.dilate(gx, _K1_11), 25, cv.CMP_GT)
+    # Keep the two float32 products separate. Fusing them changes half-byte ties.
+    t0, t1 = _sr_mix_tables(float(mix))
+    out = np.empty_like(base_rgb)
+    # Process in L2-cache-sized horizontal strips using OpenCV SIMD operations.
+    for y0 in range(0, h, _STRIP):
+        y1 = min(h, y0 + _STRIP)
+        dy = cv.subtract(sr_y[y0:y1], base_y[y0:y1], dtype=cv.CV_32F)
+        shift = cv.min(cv.max(dy, -13.0), 12.0)
+        cv.copyTo(cv.min(cv.max(dy, -3.0), 2.0), ring[y0:y1], shift)
+        cv.subtract(shift, dy, dst=shift)
+        cv.multiply(shift, mix, dst=shift)
+        buf = cv.LUT(base_rgb[y0:y1], t0)
+        cv.add(buf, cv.LUT(sr_rgb[y0:y1], t1), dst=buf)
+        cv.add(buf, cv.merge((shift, shift, shift)), dst=buf)
+        cv.add(buf, (0.5, 0.5, 0.5, 0.0), dst=buf)
+        cv.threshold(buf, 0.0, 0.0, cv.THRESH_TOZERO, dst=buf)
+        cv.threshold(buf, 255.0, 255.0, cv.THRESH_TRUNC, dst=buf)
+        out[y0:y1] = buf.astype(np.uint8)
+    return out
 
 
 @lru_cache
@@ -288,6 +380,22 @@ def detail_rgb(out, size):
     return cv.resize(rgb, size, interpolation=cv.INTER_AREA)
 
 
+def detail_luma(out, size):
+    """Convert a single-channel planar upscaler output to uint8 luma at target size."""
+    if out.dtype == np.float16:
+        values = cv.LUT(out[0].view(np.uint16), _half_to_byte())
+        if cv.minMaxLoc(values)[1] > 255:
+            raise RuntimeError("GPU detail boost failed. Set AI detail boost to Off.")
+        plane = cv.convertScaleAbs(values)
+    else:
+        if not np.isfinite(out).all():
+            raise RuntimeError("GPU detail boost failed. Set AI detail boost to Off.")
+        plane = np.clip(out[0].astype(np.float32) * 255 + 0.5, 0, 255).astype(np.uint8)
+    if plane.shape != (size[1], size[0]):
+        return cv.resize(plane, size, interpolation=cv.INTER_AREA)
+    return plane
+
+
 class DetailBooster:
     """Half-precision ONNX upscaler with halo clamping and temporal delta stabilization."""
 
@@ -301,6 +409,7 @@ class DetailBooster:
             )
         self.rw, self.rh = rw, rh
         self.out_w, self.out_h = out_w, out_h
+        self.luma_only = name in LUMA_UPSCALERS
         self.sw = max(128, round(rw * scale_in / 2) * 2)
         self.sh = max(96, round(rh * scale_in / 2) * 2)
         self.mix = float(mix)
@@ -313,9 +422,14 @@ class DetailBooster:
         ).astype("f")
         rng = np.random.default_rng(1995)
         self.grain_bank = rng.normal(0.0, 0.55, (16, 128, 128)).astype(np.float32)
+        reps_x = (out_w + 127) // 128
+        self.grain_strips = [
+            cv.repeat(tile, (_STRIP + 255) // 128, reps_x)[:, :out_w] for tile in self.grain_bank
+        ]
         self.reset()
+        channels = 1 if self.luma_only else 3
         if compile_net:
-            self.net = compile_net(model_path, (1, 3, self.sh, self.sw))
+            self.net = compile_net(model_path, (1, channels, self.sh, self.sw))
             return
 
         import onnx
@@ -346,19 +460,31 @@ class DetailBooster:
         yuv = np.concatenate([y.ravel(), u.ravel(), v.ravel()]).reshape(self.rh * 3 // 2, self.rw)
         base_rgb = cv.cvtColor(yuv, cv.COLOR_YUV2RGB_I420)
         small = cv.resize(base_rgb, (self.sw, self.sh), interpolation=cv.INTER_AREA)
-        x = np.empty((1, 3, self.sh, self.sw), dtype=np.float16)
-        for i, plane in enumerate(cv.split(small)):
-            cv.LUT(plane, self.input_lut, dst=x[0, i].view(np.uint16))
+        if self.luma_only:
+            # Feed full-range Y matching RGB2YCrCb in finish() so ArtCNN doesn't lift TV-range blacks.
+            small_y = cv.cvtColor(small, cv.COLOR_RGB2YCrCb)[:, :, 0]
+            x = np.empty((1, 1, self.sh, self.sw), dtype=np.float16)
+            cv.LUT(small_y, self.input_lut, dst=x[0, 0].view(np.uint16))
+        else:
+            x = np.empty((1, 3, self.sh, self.sw), dtype=np.float16)
+            for i, plane in enumerate(cv.split(small)):
+                cv.LUT(plane, self.input_lut, dst=x[0, i].view(np.uint16))
         out = self.net.run(None, {"input": x})[0][0]
         return base_rgb, out
 
     def finish(self, base_rgb, out):
-        sr_out = detail_rgb(out, (self.out_w, self.out_h))
         base_out = (
             base_rgb
             if (self.rw == self.out_w and self.rh == self.out_h)
             else cv.resize(base_rgb, (self.out_w, self.out_h), interpolation=cv.INTER_LANCZOS4)
         )
+        if self.luma_only:
+            sr_y = detail_luma(out, (self.out_w, self.out_h))
+            ycrcb = cv.cvtColor(base_out, cv.COLOR_RGB2YCrCb)
+            ycrcb[:, :, 0] = sr_y
+            sr_out = cv.cvtColor(ycrcb, cv.COLOR_YCrCb2RGB)
+        else:
+            sr_out = detail_rgb(out, (self.out_w, self.out_h))
         # Fast quarter-res temporal delta stabilization cuts SR shimmer with minimal CPU cost
         delta_s = (
             cv.resize(sr_out, self.flow_size, interpolation=cv.INTER_AREA).astype(np.float32)
@@ -376,27 +502,40 @@ class DetailBooster:
                 self.prev_thumb, coords, None, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE
             )
             still = np.clip(1.0 - cv.absdiff(thumb, warped_t).astype(np.float32) / 10.0, 0.0, 1.0)
-            corr = cv.resize(
-                (warped_d - delta_s) * (still[..., None] * 0.30),
-                (self.out_w, self.out_h),
-                interpolation=cv.INTER_LINEAR,
-            )
-            delta_s = delta_s + (warped_d - delta_s) * (still[..., None] * 0.30)
-            stabilized_sr = np.clip(sr_out.astype(np.float32) + corr + 0.5, 0, 255).astype(np.uint8)
+            correction = (warped_d - delta_s) * (still[..., None] * 0.30)
+            corr = cv.resize(correction, (self.out_w, self.out_h), interpolation=cv.INTER_LINEAR)
+            delta_s += correction
+            corr += sr_out
+            corr += 0.5
+            stabilized_sr = np.clip(corr, 0, 255, out=corr).astype(np.uint8)
         self.prev_thumb = thumb
         self.prev_delta_s = delta_s
         blended = clamp_sr_halos(base_out, stabilized_sr, self.mix)
         i420 = cv.cvtColor(blended, cv.COLOR_RGB2YUV_I420)
-        tile = self.grain_bank[self.frame_no % len(self.grain_bank)]
-        gy = np.tile(tile, ((self.out_h + 127) // 128, (self.out_w + 127) // 128))[
-            : self.out_h, : self.out_w
-        ]
-        ly = i420[: self.out_h].astype(np.float32)
-        flat = np.clip(1.0 - np.abs(cv.Sobel(ly, cv.CV_32F, 1, 0, ksize=3)) / 24.0, 0.0, 1.0)
-        mid = np.clip((ly - 20.0) / 30.0, 0.0, 1.0) * np.clip((232.0 - ly) / 30.0, 0.0, 1.0)
-        i420[: self.out_h] = np.clip(ly + gy * flat * mid + 0.5, 16, 235).astype(np.uint8)
+        tile = self.grain_strips[self.frame_no % len(self.grain_strips)]
+        ly = i420[: self.out_h]
+        gx_all = cv.convertScaleAbs(cv.Sobel(ly, cv.CV_16S, 1, 0, ksize=3))
+        flat_lut, mid_lut = _grain_tables()
+        for y0 in range(0, self.out_h, _STRIP):
+            y1 = min(self.out_h, y0 + _STRIP)
+            oy = y0 % 128
+            ys = ly[y0:y1]
+            grain = tile[oy : oy + (y1 - y0)].copy()
+            grain *= cv.LUT(gx_all[y0:y1], flat_lut)
+            grain *= cv.LUT(ys, mid_lut)
+            grain += ys
+            grain += 0.5
+            ys[:] = np.clip(grain, 16, 235, out=grain)
         self.frame_no += 1
         return i420.tobytes()
+
+
+@lru_cache
+def _grain_tables():
+    x = np.arange(256, dtype=np.float32)
+    flat = np.clip(1.0 - x / 24.0, 0.0, 1.0)
+    mid = np.clip((x - 20.0) / 30.0, 0.0, 1.0) * np.clip((232.0 - x) / 30.0, 0.0, 1.0)
+    return flat, mid
 
 
 def get_profile(name):
@@ -416,14 +555,31 @@ def working_size(w, h, out_width, enabled, profile):
 
 def adaptive_deripple(y, clamp=3.0, gain=0.65):
     """Suppress alternating scanline ripple while preserving monotonic horizontal edges."""
-    yf = y.astype(np.float32)
-    pad = np.pad(yf, ((1, 1), (0, 0)), mode="edge")
-    residual = 0.5 * (pad[:-2] + pad[2:]) - yf
-    rpad = np.pad(residual, ((1, 1), (0, 0)), mode="edge")
-    alt = ((residual * rpad[:-2] < 0) & (residual * rpad[2:] < 0)).astype(np.float32)
-    mask = cv.GaussianBlur(alt, (5, 3), 0.9)
-    delta = np.clip(residual, -clamp, clamp) * gain * mask
-    return np.clip(yf + delta + 0.5, 0, 255).astype(np.uint8)
+    h = y.shape[0]
+    pad = cv.copyMakeBorder(y, 1, 1, 0, 0, cv.BORDER_REPLICATE)
+    out = np.empty_like(y)
+    # Two-row overlap keeps the opposite-sign check and (5, 3) blur exact per strip.
+    for y0 in range(0, h, _STRIP):
+        y1 = min(h, y0 + _STRIP)
+        p0 = max(0, y0 - 2)
+        p1 = min(h, y1 + 2)
+        ys = y[p0:p1]
+        residual = cv.addWeighted(pad[p0:p1], 0.5, pad[p0 + 2 : p1 + 2], 0.5, 0, dtype=cv.CV_32F)
+        residual -= ys
+        # Each adjacent pair contributes to two rows. Replicated ends never alternate.
+        opposite = residual[:-1] * residual[1:] < 0
+        alt = np.zeros_like(residual)
+        alt[1:-1] = opposite[:-1] & opposite[1:]
+        mask = cv.GaussianBlur(alt, (5, 3), 0.9)
+        lo = y0 - p0
+        hi = lo + (y1 - y0)
+        res = np.clip(residual[lo:hi], -clamp, clamp)
+        res *= gain
+        res *= mask[lo:hi]
+        res += y[y0:y1]
+        res += 0.5
+        out[y0:y1] = np.clip(res, 0, 255, out=res).astype(np.uint8)
+    return out
 
 
 def estimate_chroma_shift(y, c, max_shift=5):
@@ -490,6 +646,10 @@ def suppress_hiss(samples, depth):
     """Linked stereo soft attenuation with local noise estimation and onset protection."""
     if depth == 0 or len(samples) < 4096:
         return samples
+    # Video-only workers never use the SciPy audio stack.
+    from scipy import signal
+    from scipy.ndimage import gaussian_filter, gaussian_filter1d, maximum_filter1d
+
     freq, _, z = signal.stft(samples.T, SAMPLE_RATE, nperseg=2048, noverlap=1536)
     power = (np.abs(z) ** 2).mean(0)
     smoothed = gaussian_filter(power, (1.6, 2.2))
@@ -610,17 +770,20 @@ def audio(source, start, duration, target, depth, stop, progress):
 
 
 class NeuralDenoiser:
-    def __init__(self, w, h, sigma=3.2, mix=0.60, compile_net=None):
-        if not MODEL.exists():
+    def __init__(self, w, h, sigma=3.2, mix=0.60, compile_net=None, denoiser=None):
+        name = denoiser if denoiser in DENOISER_SPECS else engine.DENOISERS[0]
+        model_path = DENOISER_SPECS[name]
+        if not model_path.exists():
             raise RuntimeError(
-                "AI model missing. Run python setup_local.py model or choose Fast restoration."
+                f"AI denoiser missing ({model_path.name}). "
+                "Run python setup_local.py model or choose Fast restoration."
             )
         padded = (h + 7) // 8 * 8
         self.mix = mix
         self.tensor = np.full((1, 2, padded, w), sigma / 255, dtype=np.float16)
         self.input_lut = (np.arange(256, dtype=np.float32) * (1 / 255)).astype(np.float16).view(np.uint16)
         if compile_net:
-            self.net = compile_net(MODEL, self.tensor.shape)
+            self.net = compile_net(model_path, self.tensor.shape)
             return
 
         import onnxruntime as ort
@@ -628,9 +791,9 @@ class NeuralDenoiser:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
         opts.enable_mem_pattern = False
-        for name, size in [("height", padded), ("width", w), ("batch", 1)]:
-            opts.add_free_dimension_override_by_name(name, size)
-        self.net = ort.InferenceSession(str(MODEL), opts, providers=["DmlExecutionProvider"])
+        for dim_name, size in [("height", padded), ("width", w), ("batch", 1)]:
+            opts.add_free_dimension_override_by_name(dim_name, size)
+        self.net = ort.InferenceSession(str(model_path), opts, providers=["DmlExecutionProvider"])
         if self.net.get_providers()[0] != "DmlExecutionProvider":
             raise RuntimeError("DirectML unavailable. Choose Fast restoration.")
 
@@ -659,25 +822,57 @@ def align_rows(y, reference):
     a, b = edges(y), edges(reference)
     margin = 16
     ref = b[:, margin:-margin]
-    costs = np.stack(
-        [
-            cv.absdiff(ref, a[:, margin + k : w // 2 - margin + k]).sum(1, dtype=np.int32) / ref.shape[1]
-            for k in range(-margin, margin + 1)
-        ]
-    )
-    best = costs.argmin(axis=0)
-    offset = (best - margin) * 2
-    ok = (costs.min(axis=0) < 0.59 * costs[margin]) & (costs[margin] > 6)
+    rw = ref.shape[1]
+    if rw <= 0:
+        return y, None
+    # Sobel(ksize=1) magnitudes are <= 510, so integer row sums fit exactly in float32 below 32k px wide.
+    if rw * 510 < (1 << 24):
+        diff0 = cv.absdiff(ref, a[:, margin : w // 2 - margin])
+        sum0 = cv.reduce(diff0, 1, cv.REDUCE_SUM, dtype=cv.CV_32F).ravel()
+        active = np.flatnonzero(sum0.astype(np.float64) / rw > 6)
+        if not len(active):
+            return y, None
+        a_act = a[active]
+        r_act = ref[active]
+        n_act = len(active)
+        costs = np.empty((2 * margin + 1, n_act), dtype=np.float64)
+        costs[margin] = sum0[active] / rw
+        diff_buf = np.empty_like(r_act)
+        for k in range(-margin, margin + 1):
+            if k == 0:
+                continue
+            cv.absdiff(r_act, a_act[:, margin + k : w // 2 - margin + k], dst=diff_buf)
+            costs[k + margin] = cv.reduce(diff_buf, 1, cv.REDUCE_SUM, dtype=cv.CV_32F).ravel() / rw
+        best = costs.argmin(axis=0)
+        c0 = costs[margin]
+        ok = (costs[best, np.arange(n_act)] < 0.59 * c0) & (c0 > 6)
+        if not ok.any():
+            return y, None
+        pos = np.zeros(h, dtype=best.dtype)
+        pos[active[ok]] = (best[ok] - margin) * 2
+    else:
+        costs = np.stack(
+            [
+                cv.absdiff(ref, a[:, margin + k : w // 2 - margin + k]).sum(1, dtype=np.int32) / rw
+                for k in range(-margin, margin + 1)
+            ]
+        )
+        best = costs.argmin(axis=0)
+        offset = (best - margin) * 2
+        ok = (costs.min(axis=0) < 0.59 * costs[margin]) & (costs[margin] > 6)
+        pos = np.where(ok, offset, 0)
     # Ignore broad camera motion. Only transient groups of displaced rows are corrected.
-    pos = np.where(ok, offset, 0)
     changes = np.flatnonzero(np.diff(np.r_[False, pos != 0, False]))
     if not len(changes):
         return y, None
     for top, bot in changes.reshape(-1, 2):
         if bot - top > h // 10:
             pos[top:bot] = 0
+    rows = np.flatnonzero(pos)
+    if not len(rows):
+        return y, None
     corrected = y.copy()
-    for row in np.flatnonzero(pos):
+    for row in rows:
         k = pos[row]
         corrected[row] = np.roll(y[row], -k)
         if k > 0:
@@ -687,13 +882,22 @@ def align_rows(y, reference):
     return corrected, pos
 
 
+@lru_cache
+def _blend_table(divisor, limit):
+    return np.clip(1 - np.arange(256, dtype=np.float32) / divisor, 0, limit)
+
+
 class VideoRepair:
     """Use neighboring frames only where optical flow and local agreement support it."""
 
-    def __init__(self, w, h, ai, profile=None, out_size=None, detail_mix=0.0, upscaler=None, compile_net=None):
+    def __init__(
+        self, w, h, ai, profile=None, out_size=None, detail_mix=0.0, upscaler=None,
+        compile_net=None, denoiser=None,
+    ):
         self.profile = profile or PROFILES["Balanced"]
         self.neural = (
-            NeuralDenoiser(w, h, self.profile["sigma"], self.profile["neural_mix"], compile_net) if ai else None
+            NeuralDenoiser(w, h, self.profile["sigma"], self.profile["neural_mix"], compile_net, denoiser)
+            if ai else None
         )
         self.detail = (
             DetailBooster(w, h, out_size[0], out_size[1], detail_mix, upscaler, compile_net)
@@ -722,7 +926,9 @@ class VideoRepair:
         if other is None or cv.absdiff(current[2], other[2]).mean() > 28:
             return None
         flow = self.flow.calc(current[2], other[2], None)
-        coords = self.grid + cv.resize(flow, (current[0].shape[1], current[0].shape[0])) * 2
+        coords = cv.resize(flow, (current[0].shape[1], current[0].shape[0]))
+        coords *= 2
+        coords += self.grid
         return cv.remap(other[0], coords, None, cv.INTER_LINEAR, borderMode=cv.BORDER_REFLECT)
 
     def repair(self, prev, cur, nxt, levels=None):
@@ -743,21 +949,33 @@ class VideoRepair:
             mask = ((diff > 25) & (agree < 9)).astype("uint8")
             horizontal = cv.morphologyEx(mask, cv.MORPH_OPEN, np.ones((1, 8), np.uint8))
             broad = cv.morphologyEx(horizontal, cv.MORPH_OPEN, np.ones((7, 1), np.uint8))
-            y = np.where(horizontal > broad, ref, y)
+            y = y.copy()
+            cv.copyTo(ref, cv.subtract(horizontal, broad), y)
             stable = cv.GaussianBlur(cv.max(agree, diff), (5, 5), 1.2)
-            blend = np.clip(1 - stable.astype("f") / prof["flow_div"], 0, prof["max_blend"])
-            y = np.clip(y + (ref.astype("f") - y) * blend + 0.5, 0, 255).astype("uint8")
+            blend = cv.LUT(stable, _blend_table(prof["flow_div"], prof["max_blend"]))
+            delta = cv.subtract(ref, y, dtype=cv.CV_32F)
+            delta *= blend
+            delta += y
+            delta += 0.5
+            y = np.clip(delta, 0, 255, out=delta).astype(np.uint8)
         # Suppress alternating-line ripple left by the HDMI scaler without blurring edges.
         y = adaptive_deripple(y, prof["ripple_clamp"], prof["ripple_gain"])
         return y, uv, shifts
 
-    def infer(self, prepared, levels):
+    def denoise(self, prepared):
         y, uv, shifts = prepared
-        prof = self.profile
         if self.neural:
             y = self.neural(y)
         else:
-            y = cv.bilateralFilter(y, *prof["fast_bilateral"])
+            y = cv.bilateralFilter(y, *self.profile["fast_bilateral"])
+        return y, uv, shifts
+
+    def infer(self, prepared, levels):
+        return self.enhance(self.denoise(prepared), levels)
+
+    def enhance(self, denoised, levels):
+        y, uv, shifts = denoised
+        prof = self.profile
         y = dehalo_mild(y, prof["dehalo"])
         su, sv = self.chroma_align.update(y, uv)
         colors = []
@@ -774,28 +992,11 @@ class VideoRepair:
     def finish(self, result):
         if self.detail:
             return self.detail.finish(*result)
-        return b"".join(p.tobytes() for p in result)
+        return b"".join(result)
 
 
 def video_info(path):
-    info = json.loads(
-        sp.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-of",
-                "json",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height,r_frame_rate,field_order",
-                str(path),
-            ],
-            creationflags=engine.HIDDEN,
-        )
-    )
-    stream = info["streams"][0]
+    stream = engine.video_stream(path)
     return (
         stream["width"],
         stream["height"],
@@ -872,6 +1073,7 @@ def render(source, target, start, end, options, stop, emit, model_cache):
             ),
         )
         check(stop)
+        denoiser = options.get("denoiser", engine.DENOISERS[0])
         detail_name = options.get("detail_boost", "Off") if ai else "Off"
         detail_mix = engine.DETAIL_BOOST.get(detail_name, 0.0)
         upscaler = options.get("upscaler", engine.UPSCALERS[0])
@@ -879,7 +1081,7 @@ def render(source, target, start, end, options, stop, emit, model_cache):
         levels = (
             estimate_levels(source, start, end, options.get("edge", 0), h) if auto_levels else None
         )
-        cache_key = (rw, rh, out_width, h, ai, strength, detail_name, upscaler)
+        cache_key = (rw, rh, out_width, h, ai, strength, denoiser, detail_name, upscaler)
         if enabled and cache_key not in model_cache:
             emit(
                 {
@@ -890,6 +1092,7 @@ def render(source, target, start, end, options, stop, emit, model_cache):
                     ),
                     "detail": (
                         f"Working {rw}×{rh} → {out_width}×{h}"
+                        + (f"   ·   {denoiser}" if ai else "")
                         + (f"   ·   {upscaler} ({detail_name})" if detail_mix > 0 else "")
                     ),
                     "fraction": audio_weight,
@@ -897,7 +1100,7 @@ def render(source, target, start, end, options, stop, emit, model_cache):
                 }
             )
             model_cache[cache_key] = VideoRepair(
-                rw, rh, ai, prof, (out_width, h), detail_mix, upscaler
+                rw, rh, ai, prof, (out_width, h), detail_mix, upscaler, denoiser=denoiser
             )
         model = model_cache.get(cache_key) if enabled else None
         if model:
@@ -944,7 +1147,8 @@ def render(source, target, start, end, options, stop, emit, model_cache):
         total = max(1, round(duration * float(Fraction(fps))))
         count = 0
         clock = time.monotonic()
-        with pipe(read_args) as src, pipe(write_args, True) as dest:
+        workers = ThreadPoolExecutor(3) if model else contextlib.nullcontext()
+        with pipe(read_args) as src, pipe(write_args, True) as dest, workers as pool:
 
             def frame():
                 raw = src.read(size)
@@ -953,10 +1157,11 @@ def render(source, target, start, end, options, stop, emit, model_cache):
                 return model.frame(raw) if model else raw
 
             prev, cur = None, frame()
+            pipeline = FramePipeline(model, frame, dest, levels, pool)
             while cur is not None:
                 check(stop)
-                nxt = frame()
-                dest.write(model.repair(prev, cur, nxt, levels) if model else cur)
+                # Previews are bounded by decoder EOF, with no checkpoint boundary.
+                nxt = pipeline.step(prev, cur, remaining=None)
                 prev, cur = cur, nxt
                 count += 1
                 if count == 1 or count % 10 == 0:
@@ -979,6 +1184,7 @@ def render(source, target, start, end, options, stop, emit, model_cache):
                             "fraction": audio_weight + video_weight * min(1.0, count / total),
                         }
                     )
+            pipeline.drain()
         emit(
             {
                 "title": "Verifying output clip…",
@@ -1000,18 +1206,19 @@ def expected_frames(duration, fps):
     return max(1, round(float(duration) * float(Fraction(fps))))
 
 
-def source_fingerprint(path):
+def source_fingerprint(path, *, reuse=False):
     stat = path.stat()
-    w, h, fps, fields = video_info(path)
-    duration = engine.probe(path)
+    info = engine.media_info(path, reuse=reuse)
+    stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+    duration = float(info["format"]["duration"])
     return {
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
         "duration": duration,
-        "width": w,
-        "height": h,
-        "fps": fps,
-        "field_order": fields,
+        "width": stream["width"],
+        "height": stream["height"],
+        "fps": stream["r_frame_rate"],
+        "field_order": stream.get("field_order", "unknown"),
     }
 
 
@@ -1066,25 +1273,36 @@ def probe_audio_valid(path):
         return False
 
 
-def _validate_segments(work_dir, state):
-    """Verify contiguous committed segments; truncate and remove corrupt tails."""
+def _validate_segments(work_dir, state, stop=None):
+    """Check packets concurrently, but only commit the contiguous valid prefix."""
+    def verify(seg):
+        if stop is not None:
+            check(stop)
+        name = seg.get("file", "")
+        count = int(seg.get("frames", 0))
+        if not re.fullmatch(r"seg-[0-9]{4}\.mp4", name) or count <= 0:
+            return None
+        path = work_dir / name
+        if not path.is_file() or probe_video_packets(path) != count:
+            return None
+        return {"file": name, "start_frame": int(seg.get("start_frame", -1)), "frames": count}
+
     valid = []
     expected_start = 0
-    for seg in state.get("segments") or []:
-        name = seg.get("file", "")
-        start_f = int(seg.get("start_frame", -1))
-        count = int(seg.get("frames", 0))
-        if (
-            not re.fullmatch(r"seg-[0-9]{4}\.mp4", name)
-            or start_f != expected_start
-            or count <= 0
-        ):
+    segments = state.get("segments") or []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        # Batches bound outstanding reads on multi-hour tapes. Join before removing files.
+        for start in range(0, len(segments), 8):
+            for seg in pool.map(verify, segments[start : start + 8]):
+                if not seg or seg["start_frame"] != expected_start:
+                    break
+                valid.append(seg)
+                expected_start += seg["frames"]
+            else:
+                continue
             break
-        seg_path = work_dir / name
-        if not seg_path.is_file() or probe_video_packets(seg_path) != count:
-            break
-        valid.append({"file": name, "start_frame": start_f, "frames": count})
-        expected_start += count
+    if stop is not None:
+        check(stop)
     keep_names = {s["file"] for s in valid} | {"sound.m4a"}
     for entry in list(work_dir.iterdir()):
         if entry.is_file() and entry.name not in keep_names:
@@ -1166,7 +1384,7 @@ def render_resumable(
     if pause is not None and pause.is_set():
         raise engine.PausedError("Restoration paused. Progress saved safely.")
 
-    done_frames = _validate_segments(work_dir, state)
+    done_frames = _validate_segments(work_dir, state, stop)
     save_state()
 
     auto_levels = bool(options.get("auto_levels", False)) and enabled
@@ -1201,6 +1419,7 @@ def render_resumable(
         params = {
             "rw": rw, "rh": rh, "out_width": out_width, "h": h, "fps": fps, "total": total,
             "chunk_frames": chunk_frames, "method": method, "strength": strength,
+            "denoiser": options.get("denoiser", engine.DENOISERS[0]),
             "detail_boost": options.get("detail_boost", "Off"),
             "upscaler": options.get("upscaler", engine.UPSCALERS[0]), "levels": levels,
         }
@@ -1287,22 +1506,24 @@ def render_resumable(
 
 
 class FramePipeline:
-    """Read the next frame and finish the last while the GPU processes this one.
+    """Read the next frame and finish the last while processing this one.
 
     Each stage has a single owner. Motion, chroma and grain histories therefore
     advance strictly in order, with no read-ahead beyond the current segment.
     """
 
-    def __init__(self, model, read, dest, levels, pool):
+    def __init__(self, model, read, dest, levels, pool, *, overlap_denoise=False):
         self.model, self.read, self.dest = model, read, dest
         self.levels, self.pool = levels, pool
         self.pending = self.writing = self.prefetched = None
+        self.overlap_denoise = overlap_denoise
+        self.denoising = None
 
     def prepare(self, prev, cur, remaining):
         nxt = self.prefetched.result() if self.prefetched else self.read()
         # Overlap the next transfer with motion repair. Keep exactly one reader
         # and never request a frame the serial pipeline would skip at a boundary.
-        if remaining > 1 and nxt is not None:
+        if (remaining is None or remaining > 1) and nxt is not None:
             self.prefetched = self.pool.submit(self.read)
         return nxt, self.model.prepare(prev, cur, nxt)
 
@@ -1315,22 +1536,39 @@ class FramePipeline:
             self.dest.write(self.model.repair(prev, cur, nxt, self.levels) if self.model else cur)
             return nxt
         nxt, prepared = self.pending.result() if self.pending else self.prepare(prev, cur, remaining)
-        if remaining > 1 and nxt is not None:
-            self.pending = self.pool.submit(self.prepare, cur, nxt, remaining - 1)
-        result = self.model.infer(prepared, self.levels)
-        self.drain()
-        self.writing = self.pool.submit(self.write, result)
+        if (remaining is None or remaining > 1) and nxt is not None:
+            following = None if remaining is None else remaining - 1
+            self.pending = self.pool.submit(self.prepare, cur, nxt, following)
+        if self.overlap_denoise:
+            # One in-flight DRUNet request. Its input tensor belongs exclusively to
+            # this stage. Color, upscaling and temporal detail stay in frame order.
+            last = self.denoising.result() if self.denoising else None
+            self.denoising = self.pool.submit(self.model.denoise, prepared)
+            if last is not None:
+                self.queue_write(self.model.enhance(last, self.levels))
+        else:
+            self.queue_write(self.model.infer(prepared, self.levels))
         return nxt
 
-    def drain(self):
+    def queue_write(self, result):
         if self.writing:
             self.writing.result()
+        self.writing = self.pool.submit(self.write, result)
+
+    def drain(self):
+        # A pause can end a segment on any frame, including the first one.
+        if self.denoising:
+            self.queue_write(self.model.enhance(self.denoising.result(), self.levels))
+            self.denoising = None
+        if self.writing:
+            self.writing.result()
+            self.writing = None
 
 
 def render_video(
     open_frames, work_dir, state, save_state, stop, pause, emit, model_cache, *,
     rw, rh, out_width, h, fps, total, chunk_frames, method, strength, detail_boost,
-    upscaler, levels, compile_net=None, encoder="Auto",
+    upscaler, levels, compile_net=None, encoder="Auto", denoiser=None,
 ):
     """Shared segment pipeline. Only the worker supplies an OpenVINO compiler."""
     done_frames = state["completed_frames"]
@@ -1340,9 +1578,10 @@ def render_video(
     ai = method == engine.RESTORE[0]
     audio_weight = 0.05 if enabled else 0.35
     video_weight = 1.0 - audio_weight
+    denoiser_name = denoiser if denoiser in DENOISER_SPECS else engine.DENOISERS[0]
     detail_name = detail_boost if ai else "Off"
     detail_mix = engine.DETAIL_BOOST.get(detail_name, 0.0)
-    cache_key = (rw, rh, out_width, h, ai, strength, detail_name, upscaler)
+    cache_key = (rw, rh, out_width, h, ai, strength, denoiser_name, detail_name, upscaler)
     if done_frames < total:
         if enabled and cache_key not in model_cache:
             emit(
@@ -1354,6 +1593,7 @@ def render_video(
                     ),
                     "detail": (
                         f"Working {rw}×{rh} → {out_width}×{h}"
+                        + (f"   ·   {denoiser_name}" if ai else "")
                         + (f"   ·   {upscaler} ({detail_name})" if detail_mix > 0 else "")
                     ),
                     "fraction": audio_weight + video_weight * (done_frames / total),
@@ -1361,7 +1601,7 @@ def render_video(
                 }
             )
             model_cache[cache_key] = VideoRepair(
-                rw, rh, ai, prof, (out_width, h), detail_mix, upscaler, compile_net
+                rw, rh, ai, prof, (out_width, h), detail_mix, upscaler, compile_net, denoiser_name
             )
         model = model_cache.get(cache_key) if enabled else None
         if model:
@@ -1384,7 +1624,7 @@ def render_video(
         if enabled and detail_mix == 0 and prof["cas"] > 0:
             out_vf += f",cas=strength={prof['cas']:.2f}"
         size = rw * rh * 3 // 2
-        start_frames = done_frames
+        start_frames = last_report = done_frames
         clock = time.monotonic()
 
         with open_frames() as src:
@@ -1427,7 +1667,12 @@ def render_video(
                     "-an",
                     "-vf",
                     out_vf,
-                    *engine.encoder_args(rate, "libx264" if compile_net else engine.select_encoder(encoder, f"{out_width}x{h}")),
+                    *engine.encoder_args(
+                        rate,
+                        engine.select_encoder(encoder, f"{out_width}x{h}")
+                        if (not compile_net or encoder == "qsv")
+                        else "libx264",
+                    ),
                     "-video_track_timescale",
                     str(fps_frac.numerator),
                     "-f",
@@ -1436,24 +1681,34 @@ def render_video(
                 ]
                 seg_frames = 0
                 paused = False
-                overlap = compile_net is not None and model and (model.neural or model.detail)
-                workers = ThreadPoolExecutor(3) if overlap else contextlib.nullcontext()
+                overlap = bool(
+                    model and model.neural and getattr(model.neural.net, "overlap_denoise", False)
+                )
+                workers = ThreadPoolExecutor(4 if overlap else 3) if model else contextlib.nullcontext()
                 with pipe(write_args, True) as dest, workers as pool:
-                    pipeline = FramePipeline(model, read_frame, dest, levels, pool)
+                    pipeline = FramePipeline(model, read_frame, dest, levels, pool, overlap_denoise=overlap)
                     while cur is not None and seg_frames < seg_target:
                         check(stop)
                         nxt = pipeline.step(prev, cur, seg_target - seg_frames)
                         prev, cur = cur, nxt
                         seg_frames += 1
                         done_frames += 1
-                        session_done = done_frames - start_frames
-                        if session_done == 1 or session_done % 10 == 0 or done_frames == total:
+                        # Do not report a frame still queued for DRUNet. At a segment
+                        # boundary, flush every stage before reporting completion.
+                        if overlap and (seg_frames == seg_target or cur is None):
+                            pipeline.drain()
+                        reported = done_frames - int(pipeline.denoising is not None)
+                        session_done = reported - start_frames
+                        if reported > last_report and (
+                            session_done == 1 or session_done % 10 == 0 or reported == total
+                        ):
+                            last_report = reported
                             elapsed = max(0.001, time.monotonic() - clock)
                             fps_now = session_done / elapsed
-                            remaining = max(0, total - done_frames) * elapsed / session_done
+                            remaining = max(0, total - reported) * elapsed / session_done
                             stage = f"{method} ({strength})" if enabled else method
                             detail = (
-                                f"Frame {done_frames:,} / {total:,}   ·   {fps_now:.1f} fps   ·   "
+                                f"Frame {reported:,} / {total:,}   ·   {fps_now:.1f} fps   ·   "
                                 f"~{engine.timestamp(remaining)} left in clip   ·   {rw}×{rh} → {out_width}×{h}"
                             )
                             if model:
@@ -1464,10 +1719,10 @@ def render_video(
                                 {
                                     "title": stage,
                                     "detail": detail,
-                                    "frames_done": done_frames,
+                                    "frames_done": reported,
                                     "frames_per_second": fps_now,
                                     "session_frames": session_done,
-                                    "fraction": audio_weight + video_weight * min(1.0, done_frames / total),
+                                    "fraction": audio_weight + video_weight * min(1.0, reported / total),
                                 }
                             )
                         if pause is not None and pause.is_set():

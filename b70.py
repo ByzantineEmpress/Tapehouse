@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import struct
-import subprocess as sp
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import sys
 import tempfile
 import threading
@@ -15,9 +15,13 @@ from pathlib import Path
 
 import engine
 
-ROOT = Path(__file__).resolve().parent
-CONFIG_FILE = ROOT / "tapehouse.local.json"
+ROOT = engine.APP_DIR
+CONFIG_FILE = engine.DATA_DIR / "tapehouse.local.json"
 REMOTE = ".local/share/tapehouse"
+
+
+def tools_dir():
+    return engine.TOOLS if engine.is_frozen() else ROOT / "tools"
 
 
 def local_config():
@@ -100,14 +104,14 @@ def install():
             host,
             (
                 f"umask 077 && mkdir -p {REMOTE}/tools && cd {REMOTE} && "
-                "uv venv --allow-existing --python 3.12 venv && "
-                "uv pip install --python venv/bin/python --no-cache "
-                "openvino==2026.5.1 numpy==2.5.5 scipy==1.18.1 opencv-python-headless==5.1.0.95"
+                + "uv venv --allow-existing --python 3.12 venv && "
+                + "uv pip install --python venv/bin/python --no-cache "
+                + "openvino==2026.5.1 numpy==2.5.5 scipy==1.18.1 opencv-python-headless==5.1.0.95"
             ),
         ],
         check=True,
     )
-    for subdir, files in [("tools/", list((ROOT / "tools").glob("*-fp16.onnx"))), ("", FILES)]:
+    for subdir, files in [("tools/", list(tools_dir().glob("*-fp16.onnx"))), ("", FILES)]:
         if files:
             sp.run(["scp", *SSH, *files, f"{host}:{REMOTE}/{subdir}"], cwd=ROOT, check=True)
 
@@ -203,12 +207,39 @@ def read_frame(source, size, pause):
     return raw
 
 
+def prepare_worker(proc, bootstrap, stop, emit):
+    from restoration import check
+
+    # Send the startup check separately so even older installations can update.
+    proc.stdin.write(bootstrap)
+    proc.stdin.flush()
+    reply = receive(proc.stdout)
+    check(stop)
+    if reply["type"] == "sync":
+        emit({"title": "Updating SSH worker…", "detail": "Syncing restoration code", "busy": True})
+        send(proc.stdin, {name: (ROOT / name).read_bytes().decode("utf-8") for name in FILES})
+        reply = receive(proc.stdout)
+        check(stop)
+    if reply["type"] == "busy":
+        raise RuntimeError("SSH worker is busy. Retry when all worker jobs finish to sync safely.")
+    if reply["type"] == "error":
+        raise RuntimeError("SSH worker setup failed. " + reply["message"])
+    if reply["type"] != "ready":
+        raise RuntimeError("Unexpected SSH worker startup response.")
+
+
 def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, params):
     from restoration import check
 
     check(stop)
     emit({"title": "Connecting to SSH worker…", "detail": "Starting restoration", "busy": True})
-    cmd = ["ssh", "-T", *SSH, require_host(), f"cd {REMOTE} && exec venv/bin/python -u b70.py worker"]
+    bootstrap = (ROOT / "worker_sync.py").read_bytes()
+    expected = version()
+    command = (
+        f"cd {REMOTE} && exec venv/bin/python -u -c "
+        f"'import sys; exec(sys.stdin.buffer.read({len(bootstrap)}))' {expected} {' '.join(FILES)}"
+    )
+    cmd = ["ssh", "-T", *SSH, require_host(), command]
     size = params["rw"] * params["rh"] * 3 // 2
     with (
         tempfile.TemporaryFile() as log,
@@ -226,11 +257,14 @@ def remote_video(open_frames, work_dir, state, save_state, stop, pause, emit, pa
         watcher = threading.Thread(target=guard, daemon=True)
         watcher.start()
         try:
+            prepare_worker(proc, bootstrap, stop, emit)
+            last = time.monotonic()
             send(
                 proc.stdin,
                 {
-                    "version": version(),
+                    "version": expected,
                     "device": CONFIG.get("openvino_device", "auto"),
+                    "encoder": CONFIG.get("worker_encoder", "cpu"),
                     "params": params,
                     "state": {
                         k: state[k]
@@ -287,11 +321,40 @@ def choose_device(available, requested):
     return requested
 
 
+def model_cache_dir():
+    """Keep compiled GPU blobs private and stop adding entries on a full cache."""
+    import shutil
+
+    cache = tools_dir() / "openvino-cache"
+    try:
+        cache.mkdir(mode=0o700, exist_ok=True)
+        if shutil.disk_usage(cache).free < 1024**3:
+            return None
+        if sum(p.stat().st_size for p in cache.iterdir() if p.is_file()) >= 512 * 1024**2:
+            return None
+    except OSError:
+        return None
+    return str(cache)
+
+
 class IntelNetwork:
     def __init__(self, core, path, shape, device):
         model = core.read_model(str(path))
         model.reshape(list(shape))
-        self.net = core.compile_model(model, device)
+        gpu = device.split(".")[0] == "GPU"
+        self.overlap_denoise = gpu
+        # Keep one request per network even for full-resolution jobs. Automatic
+        # throughput tuning can allocate many copies of the activation buffers.
+        options = {"PERFORMANCE_HINT": "LATENCY"} if gpu else {}
+        cache = model_cache_dir() if gpu else None
+        if cache:
+            try:
+                self.net = core.compile_model(model, device, {**options, "CACHE_DIR": cache})
+                return
+            except RuntimeError:
+                # A read-only or incompatible compiled cache must not block restoration.
+                pass
+        self.net = core.compile_model(model, device, options)
 
     def run(self, _outputs, inputs):
         return [self.net(inputs["input"])[0]]
@@ -303,12 +366,16 @@ def worker():
     source, out = sys.stdin.buffer, sys.stdout.buffer
     request = receive(source)
     if request["version"] != version():
-        raise RuntimeError("Worker version differs. Run .venv\\Scripts\\python.exe b70.py install.")
+        raise RuntimeError("Worker code changed during startup. Retry when the worker is idle.")
+
+    core = None
 
     def compile_net(path, shape):
-        import openvino as ov
+        nonlocal core
+        if core is None:
+            import openvino as ov
 
-        core = ov.Core()
+            core = ov.Core()
         device = choose_device(core.available_devices, request.get("device", "auto"))
         return IntelNetwork(core, path, shape, device)
 
@@ -358,6 +425,7 @@ def worker():
             emit,
             {},
             compile_net=compile_net,
+            encoder=request.get("encoder", "cpu"),
             **request["params"],
         )
 
