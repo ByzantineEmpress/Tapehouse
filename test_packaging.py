@@ -31,7 +31,7 @@ class PackagingHelperTests(unittest.TestCase):
 
     def test_frozen_portable_and_installed_paths(self):
         with tempfile.TemporaryDirectory() as d:
-            base = Path(d)
+            base = Path(d).resolve()
             exe = base / "Tapehouse.exe"
             exe.write_bytes(b"")
             internal = base / "_internal"
@@ -58,7 +58,7 @@ class PackagingHelperTests(unittest.TestCase):
 
     def test_portable_settings_path_matches_mode(self):
         with tempfile.TemporaryDirectory() as d:
-            base = Path(d)
+            base = Path(d).resolve()
             with patch.object(engine, "is_portable", return_value=False):
                 self.assertIsNone(engine.portable_settings_path())
             with (
@@ -97,6 +97,7 @@ class PackagingHelperTests(unittest.TestCase):
         self.assertEqual(report["version"], engine.VERSION)
 
     def test_build_ico_has_multiple_png_frames(self):
+        app.QApplication.instance() or app.QApplication([])
         with tempfile.TemporaryDirectory() as d:
             ico = Path(d) / "Tapehouse.ico"
             setup_local.write_ico(ico, sizes=(16, 48, 256))

@@ -167,8 +167,9 @@ jobs:
           if (-not $portableReport.ok -or -not $portableReport.portable) {
             throw "Portable self-test failed: $($portableReport | ConvertTo-Json -Compress)"
           }
-          if ($portableReport.data_dir -ne "$portableDir\Tapehouse") {
-            throw "Portable data_dir mismatch: $($portableReport.data_dir)"
+          $expectedData = (Resolve-Path "$portableDir\Tapehouse").Path
+          if ((Resolve-Path $portableReport.data_dir).Path -ne $expectedData) {
+            throw "Portable data_dir mismatch: $($portableReport.data_dir) vs $expectedData"
           }
 
           $installDir = "$env:RUNNER_TEMP\tapehouse-installed"

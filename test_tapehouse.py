@@ -281,10 +281,11 @@ class TapeTests(unittest.TestCase):
                 seen.append(float(inputs["input"].min()))
                 return [np.full((1, 1, inputs["input"].shape[2] * 2, inputs["input"].shape[3] * 2), 0.5, np.float16)]
 
-        booster = restore.DetailBooster(
-            256, 192, 256, 192, 0.38, "ArtCNN C4F32 (ultra-fast)",
-            compile_net=lambda path, shape: (seen.append((path.name, shape)), FakeNet())[1],
-        )
+        with patch.object(Path, "exists", return_value=True):
+            booster = restore.DetailBooster(
+                256, 192, 256, 192, 0.38, "ArtCNN C4F32 (ultra-fast)",
+                compile_net=lambda path, shape: (seen.append((path.name, shape)), FakeNet())[1],
+            )
         # TV-range black (Y=16) must reach the luma upscaler as full-range black (0.0), not 16/255.
         y = np.full((192, 256), 16, np.uint8)
         uv = np.full((96, 128), 128, np.uint8)
