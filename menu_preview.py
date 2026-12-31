@@ -115,25 +115,26 @@ class Results(QObject):
 
 
 class MenuEditor(QDialog):
-    def __init__(self, parent, folder, indices, both, *, originals=False):
+    def __init__(self, parent, folder, indices, both, *, originals=False, additional=()):
         super().__init__(parent)
         self.setWindowTitle("1080p Blu-ray menu & preview")
         self.resize(1170, 735)
-        self.folder, self.indices = folder, indices
-        self.data, self.cfg = engine.load(folder), menu.read_settings(folder)
-        self.paths = (
-            [folder / "Original.mkv"] * len(indices) if originals else discs.payload(folder, indices)[2:]
-        )
-        ranges = engine.scene_ranges(self.data)
-        self.ranges = [ranges[i] for i in indices]
-        self.lengths = [b - a for a, b in self.ranges]
+        mode = "both" if both else "originals" if originals else "video"
+        tapes = [discs.VideoTape(p, chosen, mode) for p, chosen in [(folder, indices), *additional]]
+        selection = menu.MenuSelection(tapes, originals)
+        self.folder, self.indices = selection.folder, selection.indices
+        self.data, self.cfg = selection.data, selection.cfg
+        self.paths, self.originals = selection.paths, selection.originals
+        self.ranges, self.lengths = selection.ranges, selection.lengths
+        self.groups = self.data.get("tape_groups")
+        indices = self.indices
         self.thumbs = None
         self.suggestions = {}
         self.pages = {}
         self.current, self.focus_id = "home", "all"
         self.playing = None
         self.player = None
-        self.continuous = False
+        self.play_until = 0
         self.reviewing = False
         self.stop = threading.Event()
         self.delay = QTimer(self, singleShot=True, interval=170)
@@ -289,6 +290,7 @@ class MenuEditor(QDialog):
         self.ai_button.setEnabled(False)
         foot.addWidget(self.ai_button)
         note = label(
+            "Changes apply only to this collection." if self.groups else
             "Both discs share these menus." if both else "Changes apply to this tape’s video discs.",
             "hint",
         )
@@ -376,7 +378,9 @@ class MenuEditor(QDialog):
         return self.cfg["clips"].get(menu.clip_key(self.data, self.indices[pos]), {})
 
     def scene_label(self, pos):
-        name = menu.caption(self.data, self.cfg, self.indices[pos])[0]
+        name, detail = menu.caption(self.data, self.cfg, self.indices[pos])
+        if self.groups:
+            name = f"{detail}  ·  {name}"
         return f"Scene {pos + 1:02}   /   {name}"
 
     def next_untitled(self):
@@ -412,7 +416,8 @@ class MenuEditor(QDialog):
         idx = self.indices[pos]
         fields = self.cfg["clips"].get(menu.clip_key(self.data, idx), {})
         self.name.setText(fields.get("title", ""))
-        self.name.setPlaceholderText(f"Clip {idx + 1:02}")
+        number = self.data["scene_labels"][idx][1] if self.groups else idx
+        self.name.setPlaceholderText(f"Clip {number + 1:02}")
         self.date.setText(fields.get("date", ""))
         self.thumbnail_status()
         if show:
@@ -451,6 +456,8 @@ class MenuEditor(QDialog):
 
     def save(self):
         try:
+            if self.groups:
+                self.folder.mkdir(exist_ok=True, parents=True)
             engine.save_json(self.folder / menu.SETTINGS, self.cfg)
         except OSError as exc:
             QMessageBox.warning(self, "Could not save the menu", str(exc))
@@ -481,9 +488,7 @@ class MenuEditor(QDialog):
         was_playing = self.playing is not None
         self.stop_playback()
         self.current = name
-        self.focus_id = key or (
-            "all" if name == "home" else f"clip{(int(name[4:]) - 1) * menu.PER_PAGE + 1}"
-        )
+        self.focus_id = key or ("all" if name == "home" else self.pages[name].buttons[0].id)
         if was_playing:
             self.refresh()
         else:
@@ -505,17 +510,24 @@ class MenuEditor(QDialog):
         self.focus_id = key
         self.sync_scene()
         action = next(b.action for b in self.pages[self.current].buttons if b.id == key)
-        kind, target = action.split(":")
+        kind, _, target = action.partition(":")
         if kind == "menu":
             self.open_page(target)
+        elif kind == "playall" or (kind == "title" and not self.groups):
+            self.play_until = len(self.indices)
+            self.play(0)
+        elif kind == "title":
+            start, count, _ = self.groups[int(target[4:]) - 1]
+            self.play_until = start + count
+            self.play(start)
         else:
-            self.continuous = kind == "title"
-            self.play(0 if self.continuous else int(target[5:]) - 1)
+            self.play_until = 0
+            self.play(int(target[5:]) - 1)
 
     def review_scene(self):
         pos = self.scene.currentIndex()
         self.current, self.focus_id = f"page{pos // menu.PER_PAGE + 1}", f"clip{pos + 1}"
-        self.continuous = False
+        self.play_until = 0
         self.play(pos, review=True)
 
     def play(self, pos, review=False):
@@ -534,9 +546,8 @@ class MenuEditor(QDialog):
         self.timeline.setPageStep(max(1, round(self.track.rate * 10)))
         self.source.setEnabled(False)
         self.review.setText("Show current thumbnail")
-        self.heading.setText(
-            f"Scene {pos + 1:02} of {len(self.indices)}   ·   Clip {self.indices[pos] + 1:02}"
-        )
+        index = self.data["scene_labels"][pos][1] if self.groups else self.indices[pos]
+        self.heading.setText(f"Scene {pos + 1:02} of {len(self.indices)}   ·   Clip {index + 1:02}")
         for w in [*self.arrows, self.enter_button]:
             w.hide()
         for w in [
@@ -679,7 +690,7 @@ class MenuEditor(QDialog):
             self.player.positionChanged.connect(self.position_changed)
         pos = self.playing
         original = self.source.currentData()
-        path = self.folder / "Original.mkv" if original else self.paths[pos]
+        path = self.originals[pos] if original else self.paths[pos]
         a, b = self.ranges[pos]
         self.start_ms, self.end_ms = (round(a * 1000), round(b * 1000)) if original else (0, None)
         self.seek_ms = self.start_ms + round(number * 1000 / self.track.rate)
@@ -723,8 +734,10 @@ class MenuEditor(QDialog):
     def next_clip(self, pos):
         if self.playing != pos or self.stop.is_set() or not self.advancing:
             return
-        if self.continuous and pos + 1 < len(self.indices):
+        if pos + 1 < self.play_until:
             self.play(pos + 1)
+        elif self.play_until:
+            self.open_page("home")
         else:
             self.back()
 
@@ -779,7 +792,7 @@ class MenuEditor(QDialog):
 
     def back(self):
         if self.playing is not None and self.current != "home":
-            self.open_page(self.current, f"clip{self.playing + 1}")
+            self.open_page(self.current, self.focus_id)
         else:
             self.open_page("home")
 

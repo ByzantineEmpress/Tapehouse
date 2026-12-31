@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess  # nosemgrep: gitlab.bandit.B404
 import tempfile
+from itertools import accumulate
 from pathlib import Path
 from uuid import uuid4
 
@@ -150,14 +151,21 @@ class ArchiveEstimate:
         self.cleaned = cleaned
         self.sizes = {}
 
-    def estimate(self, selected, budget):
+    def sizes_for(self, selected):
         for i in selected:
             if i not in self.sizes:
                 p = _clip_path(self.root, self.cleaned[i])
                 self.sizes[i] = (p, p.stat().st_size)
         files = [(p, p.stat().st_size) for p in (self.root / "Original.mkv", self.root / "tape.json")]
         files.extend(self.sizes[i] for i in selected)
-        return len(_pack(files, budget)), sum(size for _, size in files)
+        return files
+
+    def estimate(self, selected, budget):
+        return archive_totals(self.sizes_for(selected), budget)
+
+
+def archive_totals(files, budget):
+    return len(_pack(files, budget)), sum(size for _, size in files)
 
 
 def plan(files, budget):
@@ -244,7 +252,17 @@ def udf(source, target, label, capacity, stop, emit, revision=0x201):
 
 
 def archive(folder, output, capacity, stop, emit, clip_indices=None):
-    files = payload(folder, clip_indices)
+    archive_selection([(folder, clip_indices)], output, capacity, stop, emit)
+
+
+def archive_selection(selection, output, capacity, stop, emit):
+    # Each tape gets a complete, independently restorable manifest on every volume.
+    folders = {}
+    for n, (folder, indices) in enumerate(selection, 1):
+        prefix = f"Tape-{n:03}" if len(selection) > 1 else ""
+        for path in payload(folder, indices):
+            folders[path] = prefix
+    files = list(folders)
     sizes = [(p, p.stat().st_size) for p in files]
     volumes = _pack(sizes, capacity - RESERVE)
     required = sum(size for _, size in sizes)
@@ -266,11 +284,11 @@ def archive(folder, output, capacity, stop, emit, clip_indices=None):
 
         return _emit
 
-    manifest = []
+    manifests = {}
     for p, size in sizes:
         span = 0.20 * (size / total_bytes)
         base = 0.20 * (checked_done / total_bytes)
-        manifest.append(
+        manifests.setdefault(folders[p], []).append(
             {
                 "file": p.name,
                 "sha256": checksum(p, stop, weighted_emit(base, span)),
@@ -288,18 +306,21 @@ def archive(folder, output, capacity, stop, emit, clip_indices=None):
         with tempfile.TemporaryDirectory(dir=output) as temp:
             stage = Path(temp) / "data"
             stage.mkdir()
-            (stage / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
-            shutil.copyfile(HERE / "Restore.ps1", stage / "Restore.ps1")
+            for prefix, manifest in manifests.items():
+                directory = stage / prefix
+                directory.mkdir(exist_ok=True)
+                (directory / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
+                shutil.copyfile(HERE / "Restore.ps1", directory / "Restore.ps1")
             (stage / "READ ME.txt").write_text(
                 f"Tapehouse archive. Disc {i} of {len(volumes)}.\r\n"
                 "Copy all discs in this set into one new folder. Repeated files are identical.\r\n"
-                "Run Restore.ps1 in PowerShell there to reassemble split files and check SHA-256.\r\n"
+                "Run Restore.ps1 in PowerShell in each tape folder to reassemble split files and check SHA-256.\r\n"
                 "Keep enough free space for the reconstructed original. Never delete the discs\r\n"
                 "or source files until you check the restored video and have another backup.\r\n"
             )
             copied_in_vol = 0
             for path, name, pos, length in volume:
-                with path.open("rb") as src, (stage / name).open("xb") as dest:
+                with path.open("rb") as src, (stage / folders[path] / name).open("xb") as dest:
                     src.seek(pos)
                     while dest.tell() < length:
                         check(stop)
@@ -346,47 +367,49 @@ def video_rate(data):
     return (50, 1) if "50 fps" in mode or "25 fps" in mode else (60000, 1001)
 
 
-def playable(
-    folder,
-    output,
-    capacity,
-    stop,
-    emit,
-    clip_indices=None,
-    source_kind="restored",
-    iso_name="Blu-ray Video.iso",
-    label="TAPEHOUSE",
-    menu=None,
-    full_hd=DEFAULT_1080P,
-):
-    from bluray_video import author, design
+class VideoTape:
+    """One playable title, with chapter times relative to its own stream."""
 
-    data = load(folder)
-    if source_kind == "original":
-        original = folder / "Original.mkv"
-        if not original.is_file():
-            raise ValueError("Original.mkv is missing for this tape.")
+    def __init__(self, folder, indices, mode):
+        self.folder = folder
+        self.data = data = load(folder)
+        self.title = data.get("title") or folder.name
+        self.rate = video_rate(data)
+        self.original = folder / "Original.mkv"
         ranges = scene_ranges(data)
-        if not ranges:
-            raise ValueError("Original clip timestamps are unavailable in tape.json.")
-        indices = _selected_indices(len(ranges), clip_indices)
-        selected_ranges = [(float(ranges[i][0]), float(ranges[i][1])) for i in indices]
-        if any(not 0 <= a < b < math.inf for a, b in selected_ranges):
-            raise ValueError("Invalid clip timestamp range in tape.json.")
-        files = [original] * len(indices)
-    else:
-        indices = _selected_indices(len(data.get("cleaned") or []), clip_indices)
-        files = payload(folder, indices)[2:]
-    menu = menu or design(folder, data, indices, files, stop)
-    duration = sum(menu.durations)
-    # Leave room for transport packets, AC-3, mux overhead and encoder variation.
+        self.indices = _selected_indices(len(ranges), indices)
+        if not self.indices or (indices is not None and set(self.indices) != set(indices)):
+            raise ValueError(f"{self.title} has missing scenes. Refresh the library and check your selection.")
+        self.ranges = [(float(ranges[i][0]), float(ranges[i][1])) for i in self.indices]
+        if any(not 0 <= a < b < math.inf for a, b in self.ranges):
+            raise ValueError(f"Invalid clip timestamps for {self.title}.")
+        if mode in ("originals", "both") and (not self.original.is_file() or data.get("status") == "Incomplete"):
+            raise ValueError(f"Original.mkv is unavailable for {self.title}.")
+        self.restored = []
+        if mode in ("video", "both"):
+            cleaned = data.get("cleaned") or []
+            if len(cleaned) != len(ranges):
+                raise ValueError(f"Restore {self.title} before including it on this disc.")
+            self.restored = [_clip_path(folder.resolve(), cleaned[i]) for i in self.indices]
+            if any(not path.is_file() for path in self.restored):
+                raise ValueError(f"A restored clip is missing for {self.title}.")
+        self.durations = [b - a for a, b in self.ranges]
+        self.chapters = list(accumulate(self.durations, initial=0))[:-1]
+
+
+def video_bitrate(capacity, duration):
+    # Reserve room for transport packets, AC-3, mux overhead and encoder variation.
+    if not 0 < duration < math.inf:
+        raise ValueError("Select clips with valid start and end times.")
     kbps = min(16000, math.floor((capacity - RESERVE) * 8 * 0.84 / duration / 1000) - 384)
     if kbps < 3000:
         raise ValueError("Selected clips are too long for this disc at the minimum quality. Choose a larger disc or fewer clips.")
-    if shutil.disk_usage(output).free < duration * (kbps + 384) * 1000 / 8 * 2.4 + RESERVE:
-        raise ValueError("Not enough free space for the Blu-ray streams and disc image.")
-    # High-rate 1080p uses AVC level 4.2 and falls outside standard BD-Video.
-    rate = video_rate(data)
+    return kbps
+
+
+def encode_title(tape, d, target, source_kind, full_hd, kbps, stop, emit):
+    duration = sum(tape.durations)
+    rate = tape.rate
     fps = f"{rate[0]}/{rate[1]}"
     keyint = str(round(rate[0] / rate[1]))
     size = "1920:1080" if full_hd else "1280:720"
@@ -397,170 +420,149 @@ def playable(
         f"force_divisible_by=2:reset_sar=1,pad={size}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
     disc_tag = "originals" if source_kind == "original" else "restored clips"
-    with tempfile.TemporaryDirectory(dir=output) as temp:
-        d = Path(temp).resolve()
-        if source_kind == "original":
-            inputs = []
-            parts = []
-            joins = []
-            for k, (a, b) in enumerate(selected_ranges):
-                inputs += ["-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(original.resolve())]
-                parts.append(f"[{k}:v]setpts=PTS-STARTPTS,{scale_vf}[v{k}]")
-                parts.append(
-                    f"[{k}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{k}]"
-                )
-                joins.append(f"[v{k}][a{k}]")
-            parts.append(f"{''.join(joins)}concat=n={len(selected_ranges)}:v=1:a=1[v][a]")
-            src_args = inputs + ["-filter_complex", ";".join(parts), "-map", "[v]"]
-            audio_map = "[a]"
-        else:
-            lines = []
-            for path, length in zip(files, menu.durations, strict=True):
-                escaped = path.as_posix().replace("'", "'\\''")
-                lines.extend([f"file '{escaped}'", f"duration {length:.9f}"])
-            (d / "clips.txt").write_text("\n".join(lines), encoding="utf8")
-            # AAC priming can give the concat input a negative start time. Start both
-            # decoded tracks at zero so constant-rate encoding doesn't repeat frame 1.
-            src_args = [
-                "-f", "concat", "-safe", "0", "-i", "clips.txt", "-map", "0:v",
-                "-vf", f"setpts=PTS-STARTPTS,{scale_vf}", "-af", "asetpts=PTS-STARTPTS",
-            ]
-            audio_map = "0:a"
-        emit(
+    if source_kind == "original":
+        inputs = []
+        parts = []
+        joins = []
+        for k, (a, b) in enumerate(tape.ranges):
+            inputs += ["-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(tape.original.resolve())]
+            parts.append(f"[{k}:v]setpts=PTS-STARTPTS,{scale_vf}[v{k}]")
+            parts.append(
+                f"[{k}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{k}]"
+            )
+            joins.append(f"[v{k}][a{k}]")
+        parts.append(f"{''.join(joins)}concat=n={len(tape.ranges)}:v=1:a=1[v][a]")
+        src_args = inputs + ["-filter_complex", ";".join(parts), "-map", "[v]"]
+        audio_map = "[a]"
+    else:
+        lines = []
+        for path, length in zip(tape.restored, tape.durations, strict=True):
+            escaped = path.as_posix().replace("'", "'\\''")
+            lines.extend([f"file '{escaped}'", f"duration {length:.9f}"])
+        (d / "clips.txt").write_text("\n".join(lines), encoding="utf8")
+        # AAC priming can give the concat input a negative start time. Start both
+        # decoded tracks at zero so constant-rate encoding doesn't repeat frame 1.
+        src_args = [
+            "-f", "concat", "-safe", "0", "-i", "clips.txt", "-map", "0:v",
+            "-vf", f"setpts=PTS-STARTPTS,{scale_vf}", "-af", "asetpts=PTS-STARTPTS",
+        ]
+        audio_map = "0:a"
+    emit(
+        "progress",
+        {
+            "title": f"Encoding {disc_tag} Blu-ray…",
+            "detail": f"{encoding}   ·   00:00:00 / {timestamp(duration)}",
+            "fraction": 0.0,
+        },
+    )
+    run(
+        FF
+        + ["-v", "error", "-progress", "pipe:1"]
+        + src_args
+        + ["-map", audio_map, "-r", fps, "-forced-idr", "1", "-force_key_frames",
+           ",".join(f"{t:.9f}" for t in tape.chapters)]
+        + [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-profile:v",
+            "high",
+            "-level:v",
+            "4.2" if full_hd else "4.1",
+            "-bluray-compat",
+            "1",
+            "-aud",
+            "1",
+            "-b:v",
+            f"{kbps}k",
+            "-maxrate",
+            "24000k",
+            "-bufsize",
+            "24000k",
+            "-nal-hrd",
+            "vbr",
+            "-g",
+            keyint,
+            "-bf",
+            "3",
+            "-refs",
+            "4",
+            "-slices",
+            "4",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+
+            "-c:a",
+            "ac3",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-b:a",
+            "384k",
+            "-streamid", "0:4113", "-streamid", "1:4352",
+            "-f", "mpegts", "-mpegts_m2ts_mode", "1", "-mpegts_pmt_start_pid", "256",
+            target,
+        ],
+        stop,
+        lambda n: emit(
             "progress",
             {
                 "title": f"Encoding {disc_tag} Blu-ray…",
-                "detail": f"{encoding}   ·   00:00:00 / {timestamp(duration)}",
-                "fraction": 0.0,
+                "detail": f"{encoding}   ·   {timestamp(n * duration)} / {timestamp(duration)}",
+                "fraction": min(0.85, n * 0.85),
             },
-        )
-        run(
-            FF
-            + ["-v", "error", "-progress", "pipe:1"]
-            + src_args
-            + ["-map", audio_map, "-r", fps, "-forced-idr", "1", "-force_key_frames",
-               ",".join(f"{t:.9f}" for t in menu.chapters)]
-            + [
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-pix_fmt",
-                "yuv420p",
-                "-profile:v",
-                "high",
-                "-level:v",
-                "4.2" if full_hd else "4.1",
-                "-bluray-compat",
-                "1",
-                "-aud",
-                "1",
-                "-b:v",
-                f"{kbps}k",
-                "-maxrate",
-                "24000k",
-                "-bufsize",
-                "24000k",
-                "-nal-hrd",
-                "vbr",
-                "-g",
-                keyint,
-                "-bf",
-                "3",
-                "-refs",
-                "4",
-                "-slices",
-                "4",
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-                "-colorspace",
-                "bt709",
+        ),
+        duration,
+        d,
+    )
 
-                "-c:a",
-                "ac3",
-                "-ac",
-                "2",
-                "-ar",
-                "48000",
-                "-b:a",
-                "384k",
-                "-streamid", "0:4113", "-streamid", "1:4352",
-                "-f", "mpegts", "-mpegts_m2ts_mode", "1", "-mpegts_pmt_start_pid", "256",
-                "movie.m2ts",
-            ],
-            stop,
-            lambda n: emit(
-                "progress",
-                {
-                    "title": f"Encoding {disc_tag} Blu-ray…",
-                    "detail": f"{encoding}   ·   {timestamp(n * duration)} / {timestamp(duration)}",
-                    "fraction": min(0.85, n * 0.85),
-                },
-            ),
-            duration,
-            d,
-        )
+
+def playable(tapes, menu, output, capacity, stop, emit, source_kind, iso_name, label, full_hd):
+    from bluray_video import author
+
+    duration = sum(sum(t.durations) for t in tapes)
+    kbps = video_bitrate(capacity, duration)
+    if shutil.disk_usage(output).free < duration * (kbps + 384) * 1000 / 8 * 2.4 + RESERVE:
+        raise ValueError("Not enough free space for the Blu-ray streams and disc image.")
+    with tempfile.TemporaryDirectory(dir=output) as temp:
+        d = Path(temp).resolve()
+        elapsed = 0
+        for n, tape in enumerate(tapes, 1):
+            check(stop)
+            length = sum(tape.durations)
+            prefix = f"Tape {n} of {len(tapes)}  ·  " if len(tapes) > 1 else ""
+            progress = _weighted_progress(emit, 0.85 * elapsed / duration, length / duration, prefix)
+            encode_title(tape, d, f"tape{n}.m2ts", source_kind, full_hd, kbps, stop, progress)
+            elapsed += length
         author(
-            d, menu, rate, output, capacity, stop, emit, iso_name, label,
+            d, menu, tapes, output, capacity, stop, emit, iso_name, label,
             video="1080p" if full_hd else "720",
         )
 
 
-def two_disc_set(
-    folder, output, capacity, stop, emit, clip_indices=None, *,
-    original_1080p=DEFAULT_1080P, restored_1080p=DEFAULT_1080P,
-):
-    """Build two playable Blu-ray Video ISOs for selected clips: Originals and Restored."""
-    data = load(folder)
-    if len(data.get("cleaned_ranges") or []) != len(data.get("cleaned") or []):
-        raise ValueError("Original clip timestamps are unavailable in tape.json.")
-    indices = _selected_indices(len(data.get("cleaned") or []), clip_indices)
-    from bluray_video import design
-
-    menu = design(folder, data, indices, payload(folder, indices)[2:], stop)
-    playable(
-        folder,
-        output,
-        capacity,
-        stop,
-        _weighted_progress(emit, 0.0, 0.5, "Disc 1 of 2 (Originals)  ·  "),
-        clip_indices=indices,
-        source_kind="original",
-        full_hd=original_1080p,
-        iso_name="Originals.iso",
-        label="TAPE_ORIG",
-        menu=menu,
-    )
-    playable(
-        folder,
-        output,
-        capacity,
-        stop,
-        _weighted_progress(emit, 0.5, 0.5, "Disc 2 of 2 (Restored)  ·  "),
-        clip_indices=indices,
-        source_kind="restored",
-        full_hd=restored_1080p,
-        iso_name="Restored.iso",
-        label="TAPE_RESTORED",
-        menu=menu,
-    )
-    cleaned = data.get("cleaned") or []
-    ranges = data.get("cleaned_ranges") or []
+def write_disc_info(tapes, output, original_1080p, restored_1080p):
     lines = [
-        f"Tapehouse Two-Disc Blu-ray Set — {data.get('title', folder.name)}",
+        f"Tapehouse Two-Disc Blu-ray Set — {', '.join(t.title for t in tapes)}",
         f"Disc 1: Originals.iso ({'1080p' if original_1080p else '720p'} from Original.mkv)",
         f"Disc 2: Restored.iso ({'1080p' if restored_1080p else '720p'} restored clips)",
     ]
     if original_1080p or restored_1080p:
         lines.append("High frame rate 1080p has limited player support.")
     lines.extend(["", "Included clips:"])
-    for i in indices:
-        a, b = ranges[i]
-        rel = cleaned[i]
-        badge, _, _ = clip_status_badge(clip_restoration_info(data, rel))
-        lines.append(f"  Clip {i + 1:02}  {timestamp(a)} - {timestamp(b)}  ·  {badge}  ({Path(rel).name})")
+    for tape in tapes:
+        lines.append(tape.title)
+        for i, (a, b) in zip(tape.indices, tape.ranges, strict=True):
+            rel = tape.data["cleaned"][i]
+            badge, _, _ = clip_status_badge(clip_restoration_info(tape.data, rel))
+            lines.append(f"  Clip {i + 1:02}  {timestamp(a)} - {timestamp(b)}  ·  {badge}  ({Path(rel).name})")
     (output / "DISC_INFO.txt").write_text("\r\n".join(lines) + "\r\n", encoding="utf8")
 
 
@@ -568,6 +570,18 @@ def build(
     folder, destination, gb, video, stop, emit, clip_indices=None, *,
     original_1080p=DEFAULT_1080P, restored_1080p=DEFAULT_1080P,
 ):
+    return build_selection(
+        [(folder, clip_indices)], destination, gb, video, stop, emit,
+        original_1080p=original_1080p, restored_1080p=restored_1080p,
+    )
+
+
+def build_selection(
+    selection, destination, gb, video, stop, emit, *,
+    original_1080p=DEFAULT_1080P, restored_1080p=DEFAULT_1080P,
+):
+    if not selection or len({p.resolve() for p, _ in selection}) != len(selection):
+        raise ValueError("Choose one or more distinct tapes.")
     mode = "video" if video is True else "archive" if video is False else str(video)
     suffix = {
         "archive": "-Archive-",
@@ -575,25 +589,28 @@ def build(
         "originals": "-Originals-",
         "both": "-TwoDiscs-",
     }[mode]
-    output = destination / (folder.name + suffix + uuid4().hex[:6])
+    capacity = gb * GB
+    if mode != "archive":
+        from bluray_video import design
+
+        tapes = [VideoTape(p, indices, mode) for p, indices in selection]
+        video_bitrate(capacity, sum(sum(t.durations) for t in tapes))
+        menu = design(tapes, mode == "originals", stop)
+    name = selection[0][0].name if len(selection) == 1 else f"{len(selection)}-Tapes"
+    output = destination / (name + suffix + uuid4().hex[:6])
     output.mkdir(parents=True)
     emit("destination", output)
+    if mode == "archive":
+        archive_selection(selection, output, capacity, stop, emit)
+    if mode in ("originals", "both"):
+        progress = _weighted_progress(emit, 0, 0.5, "Disc 1 of 2 (Originals)  ·  ") if mode == "both" else emit
+        playable(tapes, menu, output, capacity, stop, progress, "original", "Originals.iso", "TAPE_ORIG", original_1080p)
+    if mode in ("video", "both"):
+        progress = _weighted_progress(emit, 0.5, 0.5, "Disc 2 of 2 (Restored)  ·  ") if mode == "both" else emit
+        iso, label = ("Restored.iso", "TAPE_RESTORED") if mode == "both" else ("Blu-ray Video.iso", "TAPEHOUSE")
+        playable(tapes, menu, output, capacity, stop, progress, "restored", iso, label, restored_1080p)
     if mode == "both":
-        two_disc_set(
-            folder, output, gb * GB, stop, emit, clip_indices=clip_indices,
-            original_1080p=original_1080p,
-            restored_1080p=restored_1080p,
-        )
-    elif mode == "originals":
-        playable(
-            folder, output, gb * GB, stop, emit, clip_indices=clip_indices,
-            source_kind="original", iso_name="Originals.iso", label="TAPE_ORIG",
-            full_hd=original_1080p,
-        )
-    elif mode == "video":
-        playable(folder, output, gb * GB, stop, emit, clip_indices=clip_indices, full_hd=restored_1080p)
-    else:
-        archive(folder, output, gb * GB, stop, emit, clip_indices=clip_indices)
+        write_disc_info(tapes, output, original_1080p, restored_1080p)
     return output
 
 

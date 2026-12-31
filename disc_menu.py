@@ -1,6 +1,7 @@
 """One set of menu artwork, links and remote controls for preview and HDMV."""
 
 import base64
+import hashlib
 import json
 import math
 import subprocess as sp  # nosemgrep: gitlab.bandit.B404
@@ -89,7 +90,48 @@ def photo_data(path):
     return jpeg_data(clean, 95)
 
 
+class MenuSelection:
+    """Share the same ordered scenes, artwork and source paths in preview and authoring."""
+
+    def __init__(self, tapes, originals):
+        self.originals = [t.original for t in tapes for _ in t.indices]
+        self.paths = self.originals if originals else [p for t in tapes for p in t.restored]
+        self.ranges = [span for t in tapes for span in t.ranges]
+        self.lengths = [b - a for a, b in self.ranges]
+        first = tapes[0]
+        self.folder = first.folder
+        if len(tapes) == 1:
+            self.data, self.indices = first.data, first.indices
+            self.cfg = read_settings(self.folder)
+            return
+
+        # Reordering tapes keeps the collection design. Never overwrite a tape's own menu.
+        ids = [hashlib.sha256(json.dumps([t.folder.name, t.data.get("created")]).encode()).hexdigest()
+               for t in tapes]
+        key = hashlib.sha256("".join(sorted(ids)).encode()).hexdigest()
+        self.folder = first.folder.parent / ".disc-menus" / key
+        self.cfg = read_settings(self.folder)
+        self.indices = list(range(len(self.paths)))
+        groups, keys, labels = [], [], []
+        for tape, identity in zip(tapes, ids, strict=True):
+            groups.append((len(keys), len(tape.indices), tape.title))
+            saved = read_settings(tape.folder)["clips"]
+            for index in tape.indices:
+                local = clip_key(tape.data, index)
+                key = f"{identity}/{local}"
+                keys.append(key)
+                labels.append((tape.title, index))
+                if local in saved:
+                    self.cfg["clips"].setdefault(key, saved[local].copy())
+        self.data = {
+            "title": "Family movies", "clips": self.ranges, "tape_groups": groups,
+            "scene_keys": keys, "scene_labels": labels,
+        }
+
+
 def clip_key(data, index):
+    if "scene_keys" in data:
+        return data["scene_keys"][index]
     ranges = engine.scene_ranges(data)
     if index < len(ranges):
         a, b = ranges[index]
@@ -99,7 +141,11 @@ def clip_key(data, index):
 
 def caption(data, cfg, index):
     item = cfg["clips"].get(clip_key(data, index), {})
-    return item.get("title", "").strip() or f"Clip {index + 1:02}", item.get("date", "").strip()
+    title, date = item.get("title", "").strip(), item.get("date", "").strip()
+    if "scene_labels" in data:
+        tape_title, index = data["scene_labels"][index]
+        date = f"{tape_title}  ·  {date}" if date else tape_title
+    return title or f"Clip {index + 1:02}", date
 
 
 def heading(data, cfg):
@@ -357,6 +403,9 @@ def render_pages(data, cfg, indices, thumbs, durations):
     label(draw, (167, 105), "F A M I L Y    A R C H I V E", font(19, "segoeuib"), accent)
     cover_title(draw, title, ink)
     summary = f"{n} scene{'s' if n != 1 else ''}     /     {engine.timestamp(sum(durations))}"
+    groups = data.get("tape_groups")
+    if groups:
+        summary = f"{len(groups)} tapes     /     {summary}"
     label(draw, (89, 425), summary, fill=dim, font=font(25), anchor="lm")
 
     def add_button(key, rect, action):
@@ -376,100 +425,115 @@ def render_pages(data, cfg, indices, thumbs, durations):
         )
 
     buttons = []
-    control(84, 506, 196, "Play All", "all", "title:film")
+    control(84, 506, 196, "Play All", "all", "playall" if groups else "title:tape1")
     control(300, 506, 264, "Scene Selection", "scenes", "menu:page1")
+    if groups:
+        control(584, 506, 252, "Tape Selection", "tapes", "menu:tapes1")
     draw.end()
     pages = [Page("home", home, buttons, accent)]
-    count = (n + PER_PAGE - 1) // PER_PAGE
-    for page in range(count):
-        image = cover.copy()
-        draw = QPainter(image)
-        draw.setRenderHint(QPainter.Antialiasing)
-        tint = QColor(bg)
-        tint.setAlphaF(0.91)
-        draw.fillRect(image.rect(), tint)
-        draw.setWindow(0, 0, *LAYOUT)
-        draw.setRenderHint(QPainter.SmoothPixmapTransform)
-        label(
-            draw,
-            (76, 69),
-            "Scene Selection",
-            font=font(38, "georgia"),
-            fill=ink,
-            anchor="lm",
-        )
-        label(
-            draw,
-            (1204, 70),
-            fit(title, font(23), 660),
-            font=font(23),
-            fill=dim,
-            anchor="rm",
-        )
-        buttons = []
-        for k in range(PER_PAGE):
-            pos = page * PER_PAGE + k
-            if pos >= n:
-                break
-            x, y = 73 + 385 * (k % 3), 115 + 241 * (k // 3)
-            w, h = 362, 225
-            add_button(f"clip{pos + 1}", QRect(x, y, w, h), f"playlist:scene{pos + 1}")
-            panel_rect(draw, x + 4, y + 4, w - 8, h - 8, 10, panel)
-            area = QRectF(x + 12, y + 12, 338, 139)
-            draw.fillRect(area, QColor(bg))
-            target = QRectF(thumbs[pos].rect())
-            target.setSize(target.size().scaled(area.size(), Qt.KeepAspectRatio))
-            target.moveCenter(area.center())
-            draw.drawImage(target, thumbs[pos])
-            panel_rect(draw, x + 21, y + 21, 57, 36, 6, bg)
+    scenes = [
+        (f"clip{k}", f"playlist:scene{k}", *caption(data, cfg, idx), thumb, length)
+        for k, (idx, thumb, length) in enumerate(zip(indices, thumbs, durations, strict=True), 1)
+    ]
+    sections = [("page", "Scene Selection", scenes)]
+    if groups:
+        tapes = [
+            (f"tape{k}", f"title:tape{k}", title, f"{count} scene{'s' if count != 1 else ''}",
+             thumbs[start], sum(durations[start:start + count]))
+            for k, (start, count, title) in enumerate(groups, 1)
+        ]
+        sections.append(("tapes", "Tape Selection", tapes))
+    for prefix, section, items in sections:
+        count = (len(items) + PER_PAGE - 1) // PER_PAGE
+        for page in range(count):
+            image = cover.copy()
+            draw = QPainter(image)
+            draw.setRenderHint(QPainter.Antialiasing)
+            tint = QColor(bg)
+            tint.setAlphaF(0.91)
+            draw.fillRect(image.rect(), tint)
+            draw.setWindow(0, 0, *LAYOUT)
+            draw.setRenderHint(QPainter.SmoothPixmapTransform)
             label(
                 draw,
-                (x + 49, y + 37),
-                f"{pos + 1:02}",
-                font=font(20, "segoeuib"),
-                fill=ink,
-                anchor="mm",
-            )
-            name, date = caption(data, cfg, indices[pos])
-            face = font(23, "segoeuib")
-            label(
-                draw,
-                (x + 17, y + 170),
-                fit(name, face, 328),
-                font=face,
+                (76, 69),
+                section,
+                font=font(38, "georgia"),
                 fill=ink,
                 anchor="lm",
             )
             label(
                 draw,
-                (x + 17, y + 200),
-                fit(date, font(18), 215),
-                font=font(18),
-                fill=accent,
-                anchor="lm",
-            )
-            label(
-                draw,
-                (x + w - 17, y + 200),
-                engine.timestamp(durations[pos]),
-                font=font(18),
+                (1204, 70),
+                fit(title, font(23), 660),
+                font=font(23),
                 fill=dim,
                 anchor="rm",
             )
-        control(73, 605, 188, "Back", "back", "menu:home")
-        if page:
-            control(695, 605, 174, "Previous", "prev", f"menu:page{page}")
-        if count > 1:
-            label(
-                draw,
-                (960, 636),
-                f"{page + 1} / {count}",
-                font=font(23),
-                fill=dim,
-                anchor="mm",
-            )
-        if page + 1 < count:
-            control(1051, 605, 154, "Next", "next", f"menu:page{page + 2}")
-        draw.end()
-        pages.append(Page(f"page{page + 1}", image, buttons, accent))
+            buttons = []
+            for k in range(PER_PAGE):
+                pos = page * PER_PAGE + k
+                if pos >= len(items):
+                    break
+                x, y = 73 + 385 * (k % 3), 115 + 241 * (k // 3)
+                w, h = 362, 225
+                key, action, name, date, thumb, length = items[pos]
+                add_button(key, QRect(x, y, w, h), action)
+                panel_rect(draw, x + 4, y + 4, w - 8, h - 8, 10, panel)
+                area = QRectF(x + 12, y + 12, 338, 139)
+                draw.fillRect(area, QColor(bg))
+                target = QRectF(thumb.rect())
+                target.setSize(target.size().scaled(area.size(), Qt.KeepAspectRatio))
+                target.moveCenter(area.center())
+                draw.drawImage(target, thumb)
+                panel_rect(draw, x + 21, y + 21, 57, 36, 6, bg)
+                label(
+                    draw,
+                    (x + 49, y + 37),
+                    f"{pos + 1:02}",
+                    font=font(20, "segoeuib"),
+                    fill=ink,
+                    anchor="mm",
+                )
+                face = font(23, "segoeuib")
+                label(
+                    draw,
+                    (x + 17, y + 170),
+                    fit(name, face, 328),
+                    font=face,
+                    fill=ink,
+                    anchor="lm",
+                )
+                label(
+                    draw,
+                    (x + 17, y + 200),
+                    fit(date, font(18), 215),
+                    font=font(18),
+                    fill=accent,
+                    anchor="lm",
+                )
+                label(
+                    draw,
+                    (x + w - 17, y + 200),
+                    engine.timestamp(length),
+                    font=font(18),
+                    fill=dim,
+                    anchor="rm",
+                )
+            control(73, 605, 188, "Back", "back", "menu:home")
+            if page:
+                control(695, 605, 174, "Previous", "prev", f"menu:{prefix}{page}")
+            if count > 1:
+                label(
+                    draw,
+                    (960, 636),
+                    f"{page + 1} / {count}",
+                    font=font(23),
+                    fill=dim,
+                    anchor="mm",
+                )
+            if page + 1 < count:
+                control(1051, 605, 154, "Next", "next", f"menu:{prefix}{page + 2}")
+            draw.end()
+            pages.append(Page(f"{prefix}{page + 1}", image, buttons, accent))
     return pages

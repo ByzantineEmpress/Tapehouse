@@ -9,7 +9,9 @@ from PySide6.QtCore import QPoint
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
+import bluray_video
 import disc_menu as menu
+import discs
 import engine
 from menu_preview import Canvas
 
@@ -140,6 +142,37 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(pages[3].buttons[1].action, "menu:home")
         self.assertEqual(pages[3].buttons[2].action, "menu:page2")
         self.assertEqual(menu.caption(data, cfg, indices[-1]), ("Clip 25", ""))
+
+    def test_tape_and_scene_pages_use_independent_numbering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tapes = []
+            for n in range(1, 8):
+                folder = root / str(n)
+                folder.mkdir()
+                (folder / "Original.mkv").touch()
+                engine.save(folder, {"title": f"Tape {n}", "clips": [[0, 2], [3, 4], [5, 8]]})
+                tapes.append(discs.VideoTape(folder, [0, 2], "originals"))
+            selection = menu.MenuSelection(tapes, originals=True)
+            self.assertEqual(len(set(selection.data["scene_keys"])), 14)
+            self.assertEqual(menu.caption(selection.data, selection.cfg, 13), ("Clip 03", "Tape 7"))
+            image = solid(320, 180, "navy")
+            pages = menu.render_pages(
+                selection.data, selection.cfg, selection.indices, [image] * 14, selection.lengths
+            )
+            disc = bluray_video.navigation(root, pages, tapes, "1080p")
+            self.assertTrue(disc.uses_playall)
+            self.assertEqual([p.id for p in pages], ["home", "page1", "page2", "page3", "tapes1", "tapes2"])
+            self.assertEqual(disc.menu("tapes1").buttons[-1].action, "menu:tapes2")
+            self.assertEqual(disc.menu("tapes2").buttons[-1].action, "menu:tapes1")
+            self.assertEqual(disc.menu("tapes2").buttons[0].action, "title:tape7")
+            self.assertEqual(disc.menu("page3").buttons[1].action, "playlist:scene14")
+            for n in range(1, 15):
+                playlist = disc.playlist(f"scene{n}")
+                self.assertEqual(playlist.end, f"menu:page{(n - 1) // 6 + 1}")
+                item, = playlist.items
+                chapter = (n - 1) % 2 + 1
+                self.assertEqual((item.title, item.first, item.last), (f"tape{(n + 1) // 2}", chapter, chapter))
 
     def test_custom_design(self):
         with tempfile.TemporaryDirectory() as tmp:

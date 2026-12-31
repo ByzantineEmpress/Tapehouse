@@ -111,6 +111,13 @@ Mild softening is possible. Full-frame tearing, missing fields or severe trackin
 
 Choose a tape in **Library** and click **Create disc**. Select an output folder on a drive with room for the images and temporary files.
 
+To put **several tapes on one playable disc**, choose **Add tapes…**, check the other recordings, then click **Add selected**. Choose **Blu-ray Video · Originals only** or **Blu-ray Video · Restored clips**. The restored option requires restored clips on every tape. Choosing **Two Blu-ray discs** creates a separate image for each version of the collection.
+
+- Select a tape under **Tapes on this disc** to check its clips. **All** and **None** apply to that tape. Include at least one clip from each tape.
+- Use **Move up** and **Move down** to set playback order. **Remove** takes a tape off the disc and leaves the recording in your library. Tapehouse remembers the list, order and checked clips.
+- Check the combined runtime and target bitrate. Longer collections may reduce picture quality. If they exceed the minimum bitrate budget, choose a larger disc or fewer clips.
+- Open **Menu & preview**. **Play All** follows the list, **Tape Selection** plays one tape’s checked clips, and **Scene Selection** plays one scene. Tapehouse keeps the menu for this combination of tapes in the library’s `.disc-menus` folder, separately from individual tape menus.
+
 For a single playable disc of the original footage, choose **Blu-ray Video · Originals only**. Check the scenes you want and click **Create disc image**, then **Burn Originals.iso**. You can do this as soon as the recording is saved, even if you never restore it. Tapehouse uses the scene times shown in the library, so gaps skipped by automatic breaks stay out of the movie. It encodes the selected video and audio from `Original.mkv` for Blu-ray playback and leaves the file unchanged.
 
 **1080p originals** and **1080p restored clips** are both on by default. Tapehouse encodes the movie at 1920×1080 progressive, 59.94 fps (often called 60p) or 50 fps for PAL. For a two-disc set, choose each disc’s resolution independently. Changing the export resolution leaves the library files unchanged.
@@ -137,7 +144,7 @@ Every new video disc has **1080p menus**, including discs with a 720p movie. The
 3. Under **Scene details**, pick a scene and click **Review & choose thumbnail**. Click any of the eight pictures to jump through a long scene. Press **Play** to listen for clues, then type a scene title and optional date or occasion while watching. **Next untitled** jumps to the next scene that still needs a name.
 4. Drag the timeline or click **Freeze frame** during playback. For long clips, change **Whole scene** to **1 minute** or **10 seconds** to zoom the timeline and pictures around the current frame. Use **← Frame** and **Frame →** to step one frame at a time. The arrow keys also work with the timeline focused. Click **Use this frame** to update the small picture on the left. **Show current thumbnail** returns to your choice. The lower **Reset** restores the automatic picture. The video selector switches playback between versions for a two-disc set.
 5. Click **Back** to see the updated menu. Use the mouse, on-screen controls, or click the preview and use arrow keys and Enter. **Play All** plays the clips in order. **Scene Selection** shows up to six clips per page. Selecting a scene plays only that scene and returns to its page. In the preview, Space pauses, Backspace goes back and M opens the top menu. On the disc use the player's Top Menu command or the on-screen Back button. Physical return keys vary by player.
-6. Click **Save menu**, then create the images. Tapehouse stores the design, scene labels, thumbnail frame numbers and a fitted copy of your chosen photo in **DiscMenu.json** in the tape folder. Scene choices follow the original time ranges when restored clips are regenerated. Back up this settings file separately if you want to edit the menu again after restoring a data archive. Saved menu changes apply when you create new images.
+6. Click **Save menu**, then create the images. Tapehouse stores the design, scene labels, thumbnail frame numbers and a fitted copy of your chosen photo in **DiscMenu.json** in the tape folder for a single tape or in the collection folder for multiple tapes. Scene choices follow the original time ranges when restored clips are regenerated. Back up this settings file separately if you want to edit the menu again after restoring a data archive. Saved menu changes apply when you create new images.
 
 The preview plays local source files. Actual playback depends on the player. Open the finished ISO in a Blu-ray player with menus enabled or try a BD-RE first. Opening a single M2TS stream bypasses navigation.
 
@@ -156,7 +163,7 @@ Use a writer that explicitly supports the media. For [Verbatim 100 GB M-DISC](ht
 
 Open **each ISO** with the Windows burner button. Choose the drive, enable verification and confirm the burn. Label the discs with the tape name, format and sequence number. Burn the image as a disc image. Copying the ISO file onto a data disc will not produce a playable Blu-ray. Keep another independent copy of important recordings.
 
-For multi-disc archives, copy every volume in one set into one new folder on a computer. Repeated instructions and manifests in the same set are identical. Open PowerShell there and run `.\Restore.ps1`. It combines split files, checks SHA-256 and recreates the clip folder for the library. Allow extra space for the reassembled recording and clip copies. Choose the restored folder's parent as the library folder. Watch samples from the restored original and the player disc.
+For multi-disc archives, copy every volume in one set into one new folder on a computer. Repeated instructions and manifests in the same set are identical. For a multi-tape archive, open PowerShell in each **Tape-001**, **Tape-002** and subsequent tape folder. For a single tape, open PowerShell in the combined folder. Run `.\Restore.ps1`. It combines split files, checks SHA-256 and recreates the clip folder for the library. Allow extra space for the reassembled recording and clip copies. Choose the restored folder's parent as the library folder. Watch samples from the restored original and the player disc.
 
 ## Optional SSH worker
 

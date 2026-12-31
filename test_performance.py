@@ -233,6 +233,82 @@ class PerformanceTests(unittest.TestCase):
                 reopened.refresh_library()
                 self.assertEqual(reopened.selected_disc_clips(), [0, 1])
 
+    def test_multiple_tapes_selection_order_and_combined_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = QSettings(str(Path(tmp) / "prefs.ini"), QSettings.IniFormat)
+            prefs.setValue("folder", tmp)
+            prefs.setValue("disc/mode", "video")
+            a, b, c = [Path(tmp) / name for name in ("Zoo", "Park", "Home")]
+            for folder in (a, b, c):
+                folder.mkdir()
+                (folder / "Original.mkv").touch()
+                data = {"title": folder.name, "created": "2026-01-01", "status": "Ready", "mode": "Demo",
+                            "video": "Demo", "notes": "", "clips": [[0, 5], [6, 30006]]}
+                if folder != c:
+                    data.update(cleaned=["a.mp4", "b.mp4"], cleaned_ranges=data["clips"])
+                engine.save(folder, data)
+            with (
+                patch.object(app, "open_settings", return_value=prefs),
+                patch.object(engine, "devices", return_value=([], [])),
+                patch.object(app.Window, "refresh_writer"),
+            ):
+                window = app.Window()
+                self.addCleanup(window.close)
+                window.refresh_library()
+                window.dest.setText(tmp)
+                self.assertEqual(window.disc_selection(), [(a, [0, 1])])
+                self.assertTrue(window.create.isEnabled())
+
+                def choose(dialog):
+                    choices = dialog.findChild(app.QListWidget)
+                    self.assertEqual(choices.count(), 2)
+                    choices.item(0).setCheckState(Qt.Checked)
+                    return 1
+
+                with patch.object(app.QDialog, "exec", choose):
+                    window.add_tapes.click()
+                self.assertEqual(window.disc_selection(), [(a, [0, 1]), (b, [0, 1])])
+                self.assertIn("too long", window.estimate.text())
+                self.assertFalse(window.create.isEnabled())
+                window.capacity.setCurrentIndex(1)
+                self.assertTrue(window.create.isEnabled())
+                window.disc_clips.item(1).setCheckState(Qt.Unchecked)
+                window.tape_up.click()
+                window.disc_list.setCurrentRow(1)
+                window.disc_clips.item(0).setCheckState(Qt.Unchecked)
+                self.assertEqual(window.disc_selection(), [(b, [0]), (a, [1])])
+                self.assertIn("08:20:05", window.estimate.text())
+                window.set_disc_checks(False)
+                self.assertFalse(window.create.isEnabled())
+                self.assertFalse(window.menu_button.isEnabled())
+                window.disc_clips.item(1).setCheckState(Qt.Checked)
+                window.close()
+                prefs.sync()
+                saved = QSettings(prefs.fileName(), QSettings.IniFormat)
+                with patch.object(app, "open_settings", return_value=saved):
+                    reopened = app.Window()
+                self.addCleanup(reopened.close)
+                reopened.refresh_library()
+                self.assertEqual(reopened.disc_selection(), [(b, [0]), (a, [1])])
+                self.assertEqual(reopened.disc_mode(), "video")
+                reopened.list.setCurrentRow(2)
+                self.assertEqual(reopened.to_disc.text(), "Add to disc")
+                reopened.to_disc.click()
+                self.assertEqual(reopened.disc_order, [b, a, c])
+                self.assertEqual(reopened.disc_mode(), "originals")
+                self.assertFalse(reopened.add_tapes.isEnabled())
+                with patch.object(reopened, "start_job") as start, patch.object(discs, "build_selection") as build:
+                    reopened.create.click()
+                    reopened.tape_remove.click()
+                    start.call_args.args[1](threading.Event(), None)
+                    self.assertEqual(build.call_args.args[0], [(b, [0]), (a, [1]), (c, [0, 1])])
+                self.assertEqual(reopened.disc_mode(), "video")
+                reopened.tape_remove.click()
+                self.assertEqual(reopened.disc_selection(), [(b, [0])])
+                self.assertFalse(reopened.tape_remove.isEnabled())
+                reopened.refresh_library()
+                self.assertEqual(reopened.disc_selection(), [(b, [0])])
+
     def test_blend_and_levels_match_float_reference(self):
         rng = np.random.default_rng(42)
         base, detail = rng.integers(0, 256, (2, 144, 256, 3), np.uint8)

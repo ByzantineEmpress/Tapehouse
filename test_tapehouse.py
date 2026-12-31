@@ -383,6 +383,94 @@ class TapeTests(unittest.TestCase):
             e.delete_cleaned(tape)
             self.assertNotIn("cleaned_info", e.load(tape))
 
+    def test_multi_tape_video_menus_and_archive(self):
+        from PySide6.QtCore import QThreadPool
+
+        import disc_menu
+        from bluray_video import chapter_times
+        from menu_preview import MenuEditor
+
+        qt = app.QApplication.instance() or app.QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "trip", root / "party"
+            for tape, color, rate in [(first, "red", "50"), (second, "blue", "60000/1001")]:
+                (tape / "Clean-deadbeef").mkdir(parents=True)
+                clip = "Clean-deadbeef/Clip-001.mp4"
+                sp.run(
+                    e.FF + ["-v", "error", "-f", "lavfi", "-i", f"color={color}:s=320x180:r={rate}:d=2",
+                            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "flac", str(tape / "Original.mkv"),
+                            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", str(tape / clip)],
+                    check=True, creationflags=e.HIDDEN,
+                )
+                e.save(tape, {"title": tape.name, "mode": f"{rate} fps", "status": "Ready",
+                                  "cleaned": [clip], "cleaned_ranges": [[0, 2]]})
+                cfg = disc_menu.read_settings(tape)
+                cfg["clips"][disc_menu.clip_key(e.load(tape), 0)] = {"title": color}
+                e.save_json(tape / disc_menu.SETTINGS, cfg)
+            chosen = [(second, [0]), (first, [0])]
+            editor = MenuEditor(None, *chosen[0], True, additional=chosen[1:])
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(10000))
+            qt.processEvents()
+            self.assertTrue(editor.pages, editor.info.text())
+            self.assertEqual([editor.fields(i)["title"] for i in range(2)], ["blue", "red"])
+            self.assertEqual(editor.originals[1], first / "Original.mkv")
+            self.assertGreater(editor.thumbs[0].pixelColor(320, 180).blue(), 180)
+            self.assertGreater(editor.thumbs[1].pixelColor(320, 180).red(), 180)
+            with patch.object(editor, "play") as play:
+                editor.activate("all")
+                play.assert_called_with(0)
+                self.assertEqual(editor.play_until, 2)
+                editor.activate("tapes")
+                self.assertEqual(editor.focus_id, "tape1")
+                editor.activate()
+                self.assertEqual(editor.play_until, 1)
+                editor.activate("tape2")
+                play.assert_called_with(1)
+                editor.back()
+                editor.activate("scenes")
+                editor.activate("clip2")
+                play.assert_called_with(1)
+                self.assertEqual(editor.play_until, 0)
+            editor.scene.setCurrentIndex(1)
+            editor.name.setText("New title")
+            editor.update_scene()
+            editor.save()
+            saved = disc_menu.MenuSelection([discs.VideoTape(p, idx, "originals")
+                                             for p, idx in reversed(chosen)], True)
+            self.assertEqual(disc_menu.caption(saved.data, saved.cfg, 0), ("New title", "trip"))
+            self.assertEqual(disc_menu.caption(saved.data, saved.cfg, 1), ("blue", "party"))
+            self.assertEqual(disc_menu.caption(e.load(first), disc_menu.read_settings(first), 0), ("red", ""))
+            stop = threading.Event()
+            out = discs.build_selection(chosen, root, 25, "both", stop, lambda *a: None)
+            archive = discs.build_selection(chosen, root, 25, "archive", stop, lambda *a: None)
+            self.assertEqual(len(list(archive.glob("*.iso"))), 1)
+            self.assertEqual(len(list(out.glob("*.iso"))), 2)
+            seven = seven_zip()
+            if not seven.exists():
+                return
+            for name in ("Originals", "Restored"):
+                ex = root / name
+                sp.check_output([str(seven), "x", "-y", str(out / f"{name}.iso"), f"-o{ex}"])
+                bd = ex / "BDMV"
+                self.assertEqual(len(list((bd / "STREAM").glob("*.m2ts"))), 5)
+                for n, rate in enumerate(["60000/1001", "50/1"], 1):
+                    movie = bd / f"STREAM/{n:05}.m2ts"
+                    self.assertEqual(e.video_stream(movie)["r_frame_rate"], rate)
+                    self.assertEqual(chapter_times(bd / f"PLAYLIST/{n:05}.mpls"), [0])
+                    scene = (bd / f"PLAYLIST/{n + 2:05}.mpls").read_bytes()
+                    self.assertIn(f"{n:05}M2TS".encode(), scene)
+                play_all = (bd / "PLAYLIST/00005.mpls").read_bytes()
+                self.assertLess(play_all.index(b"00001M2TS"), play_all.index(b"00002M2TS"))
+            ex = root / "extract"
+            sp.check_output([str(seven), "x", "-y", str(next(archive.glob("*.iso"))), f"-o{ex}"])
+            for n, (folder, _) in enumerate(chosen, 1):
+                copy = ex / f"Tape-{n:03}"
+                sp.check_output(["powershell.exe", "-NoProfile", "-File", str(copy / "Restore.ps1")])
+                for path in discs.payload(folder):
+                    self.assertEqual((copy / path.relative_to(folder)).read_bytes(), path.read_bytes())
+
     def test_two_disc_bluray_selected_clips(self):
         qt = app.QApplication.instance() or app.QApplication([])
         with tempfile.TemporaryDirectory() as d:
@@ -1109,7 +1197,11 @@ class TapeTests(unittest.TestCase):
                 wait_for(lambda: not w.mode)
                 self.assertTrue(list(w.result.glob("*.iso")))
                 self.assertEqual(w.burn_originals.isHidden(), kind != originals)
-                self.assertTrue(w.burn_restored.isHidden())
+                self.assertEqual(w.burn_restored.isHidden(), kind != restored)
+                if kind == restored:
+                    with patch.object(discs, "burn") as burn:
+                        w.burn_restored.click()
+                        burn.assert_called_once_with(w.result / "Blu-ray Video.iso")
                 if kind == originals:
                     if seven.exists():
                         check = Path(d) / "originals-check"

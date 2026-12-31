@@ -1,7 +1,5 @@
 """Author 1080p HDMV menus and playlists, then package as a UDF 2.50 image."""
 
-from dataclasses import dataclass
-from itertools import accumulate
 from struct import unpack_from
 
 from bdmvkit import formats, igs, nav, program
@@ -14,48 +12,29 @@ from discs import check, udf
 MENU_RATE = (24000, 1001)
 
 
-@dataclass
-class Design:
-    pages: list
-    durations: list
-    chapters: list
-
-
-def design(folder, data, indices, files, stop):
-    ranges = engine.scene_ranges(data)
-    durations = [
-        ranges[i][1] - ranges[i][0] if i < len(ranges) else engine.probe(path)
-        for i, path in zip(indices, files, strict=True)
-    ]
-    if not durations or min(durations) <= 0:
-        raise ValueError("Select clips with valid start and end times.")
-    cfg = disc_menu.read_settings(folder)
+def design(tapes, originals, stop):
+    menu = disc_menu.MenuSelection(tapes, originals)
     _, thumbnails = disc_menu.thumbnails(
-        files, durations, stop, data, cfg, indices, full_cover=not cfg.get("photo")
+        menu.paths, menu.lengths, stop, menu.data, menu.cfg, menu.indices, full_cover=not menu.cfg.get("photo")
     )
-    pages = disc_menu.render_pages(data, cfg, indices, thumbnails, durations)
-    return Design(pages, durations, list(accumulate(durations, initial=0))[:-1])
+    return disc_menu.render_pages(menu.data, menu.cfg, menu.indices, thumbnails, menu.lengths)
 
 
-def navigation(d, menu, rate, video):
-    title = program.Title(
-        "film",
-        str(d / "movie.m2ts"),
-        rate,
-        menu.chapters,
-        [program.Audio(formats.CODING_AC3)],
-        end="menu:home",
-        video=video,
-    )
-    # Each playlist refers to one chapter of the same movie. No second copy of the video.
-    scenes = [
-        program.Playlist(
-            f"scene{n}",
-            [program.PlaylistItem("film", n, n)],
-            end=f"menu:page{(n - 1) // disc_menu.PER_PAGE + 1}",
-        )
-        for n in range(1, len(menu.chapters) + 1)
-    ]
+def navigation(d, menu, tapes, video):
+    titles, scenes = [], []
+    for n, tape in enumerate(tapes, 1):
+        name = f"tape{n}"
+        titles.append(program.Title(
+            name, str(d / f"{name}.m2ts"), tape.rate, tape.chapters,
+            [program.Audio(formats.CODING_AC3)], end="menu:home", video=video,
+        ))
+        # Scene links and Play All reuse the same title streams.
+        for chapter in range(1, len(tape.chapters) + 1):
+            scenes.append(program.Playlist(
+                f"scene{len(scenes) + 1}",
+                [program.PlaylistItem(name, chapter, chapter)],
+                end=f"menu:page{len(scenes) // disc_menu.PER_PAGE + 1}",
+            ))
     pages = [
         program.Menu(
             page.id,
@@ -63,10 +42,10 @@ def navigation(d, menu, rate, video):
             [program.Button(b.id, b.action) for b in page.buttons],
             fps=MENU_RATE,
         )
-        for page in menu.pages
+        for page in menu
     ]
     disc = program.Program(
-        [title], scenes, pages, first_play="menu:home", title_key="menu:home", video="1080", fps=MENU_RATE
+        titles, scenes, pages, first_play="menu:home", title_key="menu:home", video="1080", fps=MENU_RATE
     )
     disc.check()
     return disc
@@ -174,17 +153,17 @@ def encode_page(d, page, target, links, stop):
     igs.patch_ig_stream_type(target.clip)
 
 
-def author(d, menu, rate, output, capacity, stop, emit, iso_name, label, *, video):
-    disc = navigation(d, menu, rate, video)
+def author(d, menu, tapes, output, capacity, stop, emit, iso_name, label, *, video):
+    disc = navigation(d, menu, tapes, video)
     links = nav.Navigation(disc)
-    for i, (page, target) in enumerate(zip(menu.pages, disc.menus, strict=True)):
+    for i, (page, target) in enumerate(zip(menu, disc.menus, strict=True)):
         check(stop)
         emit(
             "progress",
             {
                 "title": "Creating 1080p Blu-ray menus",
-                "detail": f"Page {i + 1} of {len(menu.pages)}",
-                "fraction": 0.85 + 0.05 * i / len(menu.pages),
+                "detail": f"Page {i + 1} of {len(menu)}",
+                "fraction": 0.85 + 0.05 * i / len(menu),
             },
         )
         encode_page(d, page, target, links, stop)
@@ -192,14 +171,15 @@ def author(d, menu, rate, output, capacity, stop, emit, iso_name, label, *, vide
     check(stop)
     emit("progress", {"title": "Indexing scenes and chapters", "detail": iso_name, "fraction": 0.90})
     stats = nav.write_program(disc, str(root), move=True)
-    if stats["chapters"] != [len(menu.chapters)]:
+    if stats["chapters"] != [len(t.chapters) for t in tapes]:
         raise ValueError("A clip is missing its chapter marker. No disc image was published.")
-    marks = chapter_times(root / "BDMV" / "PLAYLIST" / "00001.mpls")
-    if any(
-        abs(actual - wanted) > rate[1] / rate[0] + 0.0001
-        for actual, wanted in zip(marks, menu.chapters, strict=True)
-    ):
-        raise ValueError("A chapter marker missed its clip start. No disc image was published.")
+    for n, tape in enumerate(tapes, 1):
+        marks = chapter_times(root / "BDMV" / "PLAYLIST" / f"{n:05}.mpls")
+        if any(
+            abs(actual - wanted) > tape.rate[1] / tape.rate[0] + 0.0001
+            for actual, wanted in zip(marks, tape.chapters, strict=True)
+        ):
+            raise ValueError(f"A chapter missed its clip start on {tape.title}. No disc image was published.")
 
     def report(_kind, event):
         fraction = event["fraction"]
