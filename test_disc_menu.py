@@ -1,14 +1,17 @@
+import base64
 import subprocess  # nosemgrep: gitlab.bandit.B404
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
+from PySide6.QtCore import QPoint
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
 import disc_menu as menu
 import engine
+from menu_preview import Canvas
 
 
 def solid(width, height, color):
@@ -102,7 +105,19 @@ class MenuTests(unittest.TestCase):
         image = solid(320, 180, "#ffad71")
         pages = menu.render_pages(data, cfg, indices, [image] * 13, [1] * 13)
         self.assertEqual([p.id for p in pages], ["home", "page1", "page2", "page3"])
+        canvas = Canvas()
+        canvas.resize(960, 640)
+        bounds = canvas.bounds()
         for p in pages:
+            self.assertEqual(p.background.size().toTuple(), (1920, 1080))
+            canvas.display(p, p.buttons[0].id)
+            self.assertIsNone(canvas.hit(QPoint(20, 10)))
+            for button in p.buttons:
+                x, y, w, h = button.rect
+                self.assertTrue(0 <= x < x + w <= 1920 and 0 <= y < y + h <= 1080)
+                self.assertEqual(p.highlight(button, True).size().toTuple(), (w, h))
+                center = bounds.topLeft() + QPoint((x + w // 2) // 2, (y + h // 2) // 2)
+                self.assertEqual(canvas.hit(center), button.id)
             seen = set()
             pending = [p.buttons[0].id]
             while pending:
@@ -114,9 +129,10 @@ class MenuTests(unittest.TestCase):
         home = pages[0]
         mark = home.highlight(home.buttons[0])
         self.assertEqual(mark.format(), QImage.Format_RGBA8888)
-        self.assertEqual(len(menu.pixel_bytes(mark)), 196 * 66 * 4)
-        self.assertEqual(mark.pixelColor(98, 33).alpha(), 0)
-        self.assertEqual(mark.pixelColor(98, 2).name(), home.accent.lower())
+        self.assertEqual(home.buttons[0].rect, (126, 759, 294, 99))
+        self.assertEqual(len(menu.pixel_bytes(mark)), 294 * 99 * 4)
+        self.assertEqual(mark.pixelColor(147, 49).alpha(), 0)
+        self.assertEqual(mark.pixelColor(147, 4).name(), home.accent.lower())
         self.assertEqual(pages[0].moves["all"]["right"], "scenes")
         self.assertEqual(pages[1].buttons[-1].action, "menu:page2")
         self.assertEqual(pages[2].buttons[-2].action, "menu:page1")
@@ -142,9 +158,14 @@ class MenuTests(unittest.TestCase):
             cfg = menu.read_settings(folder)
             self.assertEqual(menu.caption(data, cfg, 1), ("Arrival", "July 1998"))
             self.assertEqual(menu.heading(data, cfg), "Our trip")
+            photo = QImage.fromData(base64.b64decode(cfg["photo"]))
+            self.assertEqual(photo.size().toTuple(), (1920, 1080))
+            # Existing menus may have a photo embedded at the earlier output size.
+            cfg["photo"] = menu.jpeg_data(photo.scaled(1280, 720), 95)
             frames = [solid(640, 360, "navy")]
             home, scenes = menu.render_pages(data, cfg, [1], frames, [4])
-            self.assertGreater(home.background.pixelColor(1200, 120).red(), 150)
+            self.assertEqual(home.background.size().toTuple(), (1920, 1080))
+            self.assertGreater(home.background.pixelColor(1800, 180).red(), 150)
             self.assertEqual(scenes.moves["clip1"]["down"], "back")
             self.assertNotEqual(home.preview("all"), home.preview("scenes"))
             data["cleaned_ranges"][1] = [15, 16]

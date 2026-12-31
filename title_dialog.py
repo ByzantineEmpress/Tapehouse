@@ -154,7 +154,7 @@ class TitleDialog(QDialog):
             "Start an OpenAI-compatible vision server on this PC. Only sampled pictures and any "
             "context you select go to 127.0.0.1 on the port above."
             if local
-            else "The SSH worker receives sampled pictures, restored audio and any context you select."
+            else "The SSH worker receives sampled pictures, scene audio and any context you select."
         )
 
     def edited(self, row, text):

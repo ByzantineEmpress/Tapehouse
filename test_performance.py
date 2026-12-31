@@ -142,6 +142,97 @@ class PerformanceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     discs.ArchiveEstimate(folder, ["../outside.mp4"]).estimate([0], 100)
 
+    def test_original_disc_without_restoration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = QSettings(str(Path(tmp) / "prefs.ini"), QSettings.IniFormat)
+            prefs.setValue("folder", tmp)
+            tape = Path(tmp) / "Tape"
+            tape.mkdir()
+            (tape / "Original.mkv").touch()
+            data = {
+                "title": "Original test",
+                "created": "2026-01-01",
+                "mode": "Demo",
+                "video": "Demo",
+                "status": "Original saved",
+                "notes": "",
+                "clips": [[0, 3], [7, 12]],
+                "duration": 12,
+            }
+            engine.save(tape, data)
+            with (
+                patch.object(app, "open_settings", return_value=prefs),
+                patch.object(engine, "devices", return_value=([], [])),
+                patch.object(app.Window, "refresh_writer"),
+            ):
+                window = app.Window()
+                self.addCleanup(window.close)
+                window.refresh_library()
+                self.assertTrue(window.to_disc.isEnabled())
+                self.assertFalse(window.regen_clip.isEnabled())
+                window.clips.item(0).setCheckState(Qt.Unchecked)
+                window.dest.setText(tmp)
+                window.to_disc.click()
+                self.assertEqual(window.disc_mode(), "originals")
+                self.assertEqual(window.disc_hd_options(), (True, False))
+                self.assertEqual(window.selected_disc_clips(), [1])
+                self.assertIn("Originals.iso", window.estimate.text())
+                self.assertIn("00:00:05", window.estimate.text())
+                self.assertTrue(window.menu_button.isEnabled())
+                self.assertFalse(window.capacity.model().item(2).isEnabled())
+                self.assertTrue(window.create.isEnabled())
+                window.set_disc_checks(False)
+                self.assertFalse(window.create.isEnabled())
+                self.assertFalse(window.menu_button.isEnabled())
+                window.set_disc_checks(True)
+                self.assertFalse(window.regen_clip.isEnabled())
+                data.update(cleaned=["one.mp4", "two.mp4"], cleaned_ranges=data["clips"], status="Ready")
+                engine.save(tape, data)
+                window.refresh_library()
+                window.kind.setCurrentIndex(window.kind.findData("video"))
+                window.disc_clips.item(1).setCheckState(Qt.Unchecked)
+                self.assertEqual(window.disc_hd_options(), (False, True))
+                self.assertIn("59.94 fps", window.restored_1080p.text())
+                window.kind.setCurrentIndex(window.kind.findData("both"))
+                self.assertEqual(window.disc_hd_options(), (True, True))
+                window.original_1080p.setChecked(False)
+                self.assertIn("720p originals + 1080p restored", window.estimate.text())
+                window.restored_1080p.setChecked(False)
+                self.assertIn("720p H.264", window.estimate.text())
+                self.assertNotIn("BD-RE", window.estimate.text())
+                window.original_1080p.setChecked(True)
+                self.assertIn("1080p originals + 720p restored", window.estimate.text())
+                window.kind.setCurrentIndex(window.kind.findData("originals"))
+                self.assertEqual(window.selected_disc_clips(), [0])
+                self.assertIn("Original.mkv", window.disc_clips.item(0).toolTip())
+                window.clips.setCurrentRow(1)
+                window.kind.setCurrentIndex(window.kind.findData("archive"))
+                window.capacity.setCurrentIndex(2)
+                window.kind.setCurrentIndex(window.kind.findData("both"))
+                window.capacity.setCurrentIndex(1)
+                with patch.object(window, "clean_again") as regenerate:
+                    window.regenerate_selected_clip()
+                    regenerate.assert_called_once_with(clip_index=1, clip_indices=[0])
+                window.close()
+                prefs.sync()
+                saved = QSettings(prefs.fileName(), QSettings.IniFormat)
+                with patch.object(app, "open_settings", return_value=saved):
+                    reopened = app.Window()
+                self.addCleanup(reopened.close)
+                reopened.refresh_library()
+                self.assertEqual(reopened.disc_mode(), "both")
+                self.assertEqual(reopened.gb(), 50)
+                self.assertEqual(reopened.dest.text(), tmp)
+                self.assertEqual(reopened.disc_hd_options(), (True, False))
+                self.assertEqual(reopened.selected_disc_clips(), [0])
+                self.assertEqual(reopened.clips.currentRow(), 1)
+                reopened.kind.setCurrentIndex(reopened.kind.findData("archive"))
+                self.assertEqual(reopened.gb(), 100)
+                data.update(cleaned_ranges=[[0, 2], [5, 12]])
+                engine.save(tape, data)
+                reopened.refresh_library()
+                self.assertEqual(reopened.selected_disc_clips(), [0, 1])
+
     def test_blend_and_levels_match_float_reference(self):
         rng = np.random.default_rng(42)
         base, detail = rng.integers(0, 256, (2, 144, 256, 3), np.uint8)

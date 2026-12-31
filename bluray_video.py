@@ -1,4 +1,4 @@
-"""Author 720p HDMV menus and playlists, then package as a UDF 2.50 image."""
+"""Author 1080p HDMV menus and playlists, then package as a UDF 2.50 image."""
 
 from dataclasses import dataclass
 from itertools import accumulate
@@ -10,6 +10,9 @@ import disc_menu
 import engine
 from discs import check, udf
 
+# Static menus use a standard progressive 1080 rate, independent of the movie.
+MENU_RATE = (24000, 1001)
+
 
 @dataclass
 class Design:
@@ -19,7 +22,7 @@ class Design:
 
 
 def design(folder, data, indices, files, stop):
-    ranges = data.get("cleaned_ranges", [])
+    ranges = engine.scene_ranges(data)
     durations = [
         ranges[i][1] - ranges[i][0] if i < len(ranges) else engine.probe(path)
         for i, path in zip(indices, files, strict=True)
@@ -27,12 +30,14 @@ def design(folder, data, indices, files, stop):
     if not durations or min(durations) <= 0:
         raise ValueError("Select clips with valid start and end times.")
     cfg = disc_menu.read_settings(folder)
-    _, thumbnails = disc_menu.thumbnails(files, durations, stop, data, cfg, indices)
+    _, thumbnails = disc_menu.thumbnails(
+        files, durations, stop, data, cfg, indices, full_cover=not cfg.get("photo")
+    )
     pages = disc_menu.render_pages(data, cfg, indices, thumbnails, durations)
     return Design(pages, durations, list(accumulate(durations, initial=0))[:-1])
 
 
-def navigation(d, menu, rate):
+def navigation(d, menu, rate, video):
     title = program.Title(
         "film",
         str(d / "movie.m2ts"),
@@ -40,6 +45,7 @@ def navigation(d, menu, rate):
         menu.chapters,
         [program.Audio(formats.CODING_AC3)],
         end="menu:home",
+        video=video,
     )
     # Each playlist refers to one chapter of the same movie. No second copy of the video.
     scenes = [
@@ -55,12 +61,12 @@ def navigation(d, menu, rate):
             page.id,
             str(d / f"{page.id}.m2ts"),
             [program.Button(b.id, b.action) for b in page.buttons],
-            fps=rate,
+            fps=MENU_RATE,
         )
         for page in menu.pages
     ]
     disc = program.Program(
-        [title], scenes, pages, first_play="menu:home", title_key="menu:home", video="720", fps=rate
+        [title], scenes, pages, first_play="menu:home", title_key="menu:home", video="1080", fps=MENU_RATE
     )
     disc.check()
     return disc
@@ -75,7 +81,8 @@ def chapter_times(playlist):
     return [(t - marks[0]) / 45000 for t in marks]
 
 
-def encode_page(d, page, target, links, rate, stop):
+def encode_page(d, page, target, links, stop):
+    rate = target.fps
     buttons = [
         igs.Button(
             b.id,
@@ -88,7 +95,7 @@ def encode_page(d, page, target, links, rate, stop):
         for b, action in zip(page.buttons, target.buttons, strict=True)
     ]
     (d / "page.sup").write_bytes(
-        igs.ig_stream(buttons, formats.FORMATS_720[rate][1], size=disc_menu.SIZE)
+        igs.ig_stream(buttons, formats.FORMATS[rate][1], size=disc_menu.SIZE)
     )
     if not page.background.save(str(d / "page.png")):
         raise OSError("Cannot save the menu background.")
@@ -167,21 +174,20 @@ def encode_page(d, page, target, links, rate, stop):
     igs.patch_ig_stream_type(target.clip)
 
 
-def author(d, menu, pal, output, capacity, stop, emit, iso_name, label):
-    rate = (50, 1) if pal else (60000, 1001)
-    disc = navigation(d, menu, rate)
+def author(d, menu, rate, output, capacity, stop, emit, iso_name, label, *, video):
+    disc = navigation(d, menu, rate, video)
     links = nav.Navigation(disc)
     for i, (page, target) in enumerate(zip(menu.pages, disc.menus, strict=True)):
         check(stop)
         emit(
             "progress",
             {
-                "title": "Creating interactive Blu-ray menus",
+                "title": "Creating 1080p Blu-ray menus",
                 "detail": f"Page {i + 1} of {len(menu.pages)}",
                 "fraction": 0.85 + 0.05 * i / len(menu.pages),
             },
         )
-        encode_page(d, page, target, links, rate, stop)
+        encode_page(d, page, target, links, stop)
     root = d / "disc"
     check(stop)
     emit("progress", {"title": "Indexing scenes and chapters", "detail": iso_name, "fraction": 0.90})

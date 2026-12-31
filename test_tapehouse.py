@@ -1,4 +1,5 @@
 import itertools
+import json
 import os
 import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import tempfile
@@ -377,6 +378,7 @@ class TapeTests(unittest.TestCase):
             self.assertNotIn("cleaned_info", e.load(tape))
 
     def test_two_disc_bluray_selected_clips(self):
+        qt = app.QApplication.instance() or app.QApplication([])
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             tape = root / "tape"
@@ -488,18 +490,47 @@ class TapeTests(unittest.TestCase):
             info_txt = (out / "DISC_INFO.txt").read_text(encoding="utf8")
             self.assertTrue(orig_iso.is_file())
             self.assertTrue(rest_iso.is_file())
+            self.assertIn("Restored.iso (1080p restored clips)", info_txt)
             self.assertIn("Clip 01", info_txt)
             self.assertIn("Clip 03", info_txt)
             self.assertNotIn("Clip 02", info_txt)
             self.assertIn("Restored · Nomos8kSC", info_txt)
             self.assertIn("No filters", info_txt)
-            seven = Path("C:/Program Files/7-Zip/7z.exe")
+            # A saved tape can make the same selection without any restored media.
+            data = e.load(tape)
+            data["clips"] = data["cleaned_ranges"]
+            e.save(tape, data)
+            e.delete_cleaned(tape)
+            before = orig.read_bytes()
+            from PySide6.QtCore import QThreadPool
+
+            from menu_preview import MenuEditor
+
+            editor = MenuEditor(None, tape, [0, 2], False, originals=True)
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(10000))
+            qt.processEvents()
+            self.assertTrue(editor.pages, editor.info.text())
+            self.assertEqual(editor.source.currentText(), "Original video")
+            self.assertEqual(editor.thumbs[0].size().toTuple(), (1920, 1080))
+            self.assertEqual(editor.thumbs[1].size().toTuple(), (640, 360))
+            self.assertEqual(editor.tracks[1].span, (4, 6))
+            self.assertGreater(editor.thumbs[0].pixelColor(320, 180).red(), 180)
+            self.assertGreater(editor.thumbs[1].pixelColor(320, 180).blue(), 180)
+            editor.reject()
+            single = discs.build(
+                tape, root, 25, "originals", threading.Event(), lambda *a: None, [0, 2],
+                original_1080p=False,
+            )
+            self.assertEqual(list(single.iterdir()), [single / "Originals.iso"])
+            self.assertEqual(orig.read_bytes(), before)
+            seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
             if not seven.exists():
                 return
             menu_streams = []
-            for tag, iso in (("orig", orig_iso), ("rest", rest_iso)):
+            for tag, iso in (("orig", orig_iso), ("rest", rest_iso), ("single", single / "Originals.iso")):
                 ex = root / f"ex_{tag}"
                 sp.check_output([str(seven), "x", "-y", str(iso), f"-o{ex}"])
+                from bdmvkit.clip import read_clpi
                 from bdmvkit.m2ts import stream_pids
 
                 from bluray_video import chapter_times
@@ -510,8 +541,28 @@ class TapeTests(unittest.TestCase):
                 streams = [bd / f"STREAM/{i:05}.m2ts" for i in (2, 3)]
                 for stream in streams:
                     self.assertEqual(stream_pids(stream)[0x1400], 0x91)
+                    clip_info = read_clpi((bd / "CLIPINF" / f"{stream.stem}.clpi").read_bytes())
+                    menu_video = next(s for s in clip_info.streams if s.kind == "video")
+                    self.assertEqual(menu_video.attributes[1], 0x61)  # 1080p, 23.976 fps
+                    # FFprobe can omit codec_type for the interactive graphics stream.
+                    tracks = json.loads(e._probe_media(stream))["streams"]
+                    picture = next(s for s in tracks if s.get("codec_type") == "video")
+                    self.assertEqual((picture["width"], picture["height"]), (1920, 1080))
+                    self.assertEqual(picture["field_order"], "progressive")
+                    self.assertEqual(picture["r_frame_rate"], "24000/1001")
                 menu_streams.append([s.read_bytes() for s in streams])
                 m2ts = ex / "BDMV/STREAM/00001.m2ts"
+                stream = e.video_stream(m2ts)
+                self.assertEqual(stream["r_frame_rate"], "50/1")
+                self.assertEqual(stream["field_order"], "progressive")
+                self.assertEqual(restore.probe_video_packets(m2ts), 200)
+                self.assertEqual(
+                    (stream["width"], stream["height"], stream["level"]),
+                    (1280, 720, 41) if tag == "single" else (1920, 1080, 42),
+                )
+                info = read_clpi((bd / "CLIPINF/00001.clpi").read_bytes())
+                video = next(s for s in info.streams if s.kind == "video")
+                self.assertEqual(video.attributes[1], 0x56 if tag == "single" else 0x66)
                 self.assertAlmostEqual(e.probe(m2ts), 4.0, delta=0.45)
                 for ts, chan in ((1.0, 0), (3.0, 2)):
                     raw = sp.check_output(
@@ -980,6 +1031,9 @@ class TapeTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as d,
+            patch.object(app, "open_settings", return_value=app.QSettings(
+                str(Path(d) / "prefs.ini"), app.QSettings.IniFormat
+            )),
             patch.object(app, "open_path"),
             patch.object(app.QMessageBox, "warning", side_effect=lambda *args: errors.append(args[-1])),
         ):
@@ -1031,15 +1085,38 @@ class TapeTests(unittest.TestCase):
             editor.save()
             self.assertTrue((tape / "DiscMenu.json").is_file())
             w.dest.setText(d)
-            for kind in [0, 1]:
+            seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
+            originals = w.kind.findData("originals")
+            restored = w.kind.findData("video")
+            for kind in [originals, 0, restored]:
                 w.kind.setCurrentIndex(kind)
+                self.assertEqual(w.original_1080p.isHidden(), kind != originals)
+                self.assertEqual(w.restored_1080p.isHidden(), kind != restored)
+                if kind in (originals, restored):
+                    option = w.original_1080p if kind == originals else w.restored_1080p
+                    self.assertTrue(option.isChecked())
+                    self.assertIn("1080p H.264", w.estimate.text())
+                    self.assertIn("BD-RE", w.estimate.text())
                 w.estimate_disc()
                 self.assertEqual(w.menu_button.isHidden(), kind == 0)
                 w.create.click()
                 wait_for(lambda: not w.mode)
                 self.assertTrue(list(w.result.glob("*.iso")))
+                self.assertEqual(w.burn_originals.isHidden(), kind != originals)
+                self.assertTrue(w.burn_restored.isHidden())
+                if kind == originals:
+                    if seven.exists():
+                        check = Path(d) / "originals-check"
+                        sp.check_output([str(seven), "x", "-y", str(w.result / "Originals.iso"), f"-o{check}"])
+                        stream = e.video_stream(check / "BDMV/STREAM/00001.m2ts")
+                        self.assertEqual((stream["width"], stream["height"]), (1920, 1080))
+                        self.assertEqual(stream["r_frame_rate"], "60000/1001")
+                        self.assertEqual(stream["field_order"], "progressive")
+                    with patch.object(discs, "burn") as burn:
+                        w.burn_originals.click()
+                        burn.assert_called_once_with(w.result / "Originals.iso")
             w.close()
-            if not (seven := Path("C:/Program Files/7-Zip/7z.exe")).exists():
+            if not seven.exists():
                 return
             out = Path(d) / "verify"
             with patch.object(discs, "RESERVE", 1_500_000):
@@ -1052,7 +1129,12 @@ class TapeTests(unittest.TestCase):
             sp.check_output(["powershell.exe", "-NoProfile", "-File", str(out / "Restore.ps1")])
             self.assertEqual((out / "Original.mkv").read_bytes(), (tape / "Original.mkv").read_bytes())
             self.assertTrue(all(path.exists() for path in discs.payload(out)))
-            self.assertAlmostEqual(e.probe(out / "BDMV/STREAM/00001.m2ts"), 11.2, delta=0.5)
+            movie = out / "BDMV/STREAM/00001.m2ts"
+            self.assertAlmostEqual(e.probe(movie), 11.2, delta=0.5)
+            stream = e.video_stream(movie)
+            self.assertEqual((stream["width"], stream["height"]), (1920, 1080))
+            self.assertEqual(stream["r_frame_rate"], "60000/1001")
+            self.assertEqual(stream["field_order"], "progressive")
 
 
 if __name__ == "__main__":

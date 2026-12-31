@@ -10,7 +10,7 @@ from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, QRect, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QRect, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -24,7 +24,9 @@ from PySide6.QtGui import (
 
 import engine
 
-SIZE = (1280, 720)
+SIZE = (1920, 1080)
+LAYOUT = (1280, 720)
+THUMB_SIZE = (640, 360)
 PER_PAGE = 6
 THEMES = {
     "Midnight": ("#111D31", "#22334C", "#FFB791", "#FDF6EA", "#C9D5E3"),
@@ -88,7 +90,7 @@ def photo_data(path):
 
 
 def clip_key(data, index):
-    ranges = data.get("cleaned_ranges") or []
+    ranges = engine.scene_ranges(data)
     if index < len(ranges):
         a, b = ranges[index]
         return f"{a:.6f}-{b:.6f}"
@@ -109,19 +111,20 @@ class ClipFrames:
     path: Path
     rate: Fraction
     count: int
+    span: tuple[float, float] | None = None
 
     @classmethod
-    def probe(cls, path):
-        # Tapehouse restores to CFR MP4. The container average can include edit-list padding.
+    def probe(cls, path, span=None):
         try:
             stream = engine.video_stream(path, timeout=10)
             rate = Fraction(stream["r_frame_rate"])
-            count = int(stream["nb_frames"])
+            # MKV captures often omit nb_frames. Limit review to the selected tape interval.
+            count = max(1, round((span[1] - span[0]) * rate)) if span else int(stream["nb_frames"])
             if not 0 < rate <= 240 or count < 1:
                 raise ValueError
         except (KeyError, IndexError, ValueError, ZeroDivisionError) as exc:
             raise ValueError(f"Cannot read frame timing from {path.name}.") from exc
-        return cls(path, rate, count)
+        return cls(path, rate, count, span)
 
     def index(self, seconds):
         return min(self.count - 1, max(0, round(seconds * self.rate)))
@@ -141,15 +144,17 @@ class ClipFrames:
         except (ValueError, ZeroDivisionError, TypeError) as exc:
             raise ValueError("Invalid saved thumbnail position.") from exc
 
-    def read(self, number):
+    def read(self, number, size=THUMB_SIZE):
         if not 0 <= number < self.count:
             raise ValueError("Frame outside this scene.")
         # Seek just before the requested presentation time, so microsecond rounding
         # at rates such as 60000/1001 can't discard the requested frame.
-        return read_still(self.path, max(0, (number - 0.25) / self.rate))
+        start = self.span[0] if self.span else 0
+        return read_still(self.path, start + max(0, (number - 0.25) / self.rate), size)
 
 
-def read_still(path, seek):
+def read_still(path, seek, size=THUMB_SIZE):
+    w, h = size
     cmd = engine.FF + [
         "-loglevel",
         "error",
@@ -166,7 +171,7 @@ def read_still(path, seek):
         "-fps_mode",
         "passthrough",
         "-vf",
-        "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
+        f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
         "-pix_fmt",
         "rgb24",
         "-f",
@@ -174,8 +179,8 @@ def read_still(path, seek):
         "pipe:1",
     ]
     p = sp.run(cmd, capture_output=True, creationflags=engine.HIDDEN, timeout=20, check=False)
-    if not p.returncode and len(p.stdout) == 640 * 360 * 3:
-        return QImage(p.stdout, 640, 360, 640 * 3, QImage.Format_RGB888).copy()
+    if not p.returncode and len(p.stdout) == w * h * 3:
+        return QImage(p.stdout, w, h, w * 3, QImage.Format_RGB888).copy()
     raise ValueError(f"Could not read a menu thumbnail from {path.name}.")
 
 
@@ -185,17 +190,24 @@ def _thumbnail(key, track, number):
     return track.read(number)
 
 
-def thumbnails(paths, durations, stop, data, cfg, indices):
+@lru_cache(maxsize=2)
+def _cover_frame(key, track, number):
+    return track.read(number, SIZE)
+
+
+def thumbnails(paths, durations, stop, data, cfg, indices, *, full_cover=False):
     def load(row):
         if stop.is_set():
             raise InterruptedError("Cancelled")
         path, duration, index = row
         key = engine.media_key(path)
-        track = ClipFrames.probe(path)
+        span = tuple(engine.scene_ranges(data)[index]) if path.name == "Original.mkv" else None
+        track = ClipFrames.probe(path, span)
         number = track.saved(cfg["clips"].get(clip_key(data, index), {}))
         if number is None:
             number = track.automatic(duration)
-        return track, QImage(_thumbnail(key, track, number))
+        read = _cover_frame if full_cover and index == indices[0] else _thumbnail
+        return track, QImage(read(key, track, number))
 
     rows = list(zip(paths, durations, indices, strict=True))
     if len(rows) > 1:
@@ -250,8 +262,8 @@ class Page:
         image = QImage(w, h, QImage.Format_RGBA8888)
         image.fill(Qt.transparent)
         with QPainter(image) as painter:
-            painter.setPen(QPen(QColor("white" if active else self.accent), 5))
-            painter.drawRoundedRect(2, 2, w - 5, h - 5, 12, 12)
+            painter.setPen(QPen(QColor("white" if active else self.accent), 8))
+            painter.drawRoundedRect(4, 4, w - 8, h - 8, 18, 18)
         return image
 
     def preview(self, current):
@@ -279,7 +291,7 @@ def label(draw, xy, text, font, fill, anchor="lm"):
     draw.setFont(font)
     draw.setPen(QColor(fill))
     align = {"lm": Qt.AlignLeft, "mm": Qt.AlignHCenter, "rm": Qt.AlignRight}[anchor]
-    rect = QRect(0, 0, SIZE[0], 120)
+    rect = QRect(0, 0, LAYOUT[0], 120)
     rect.moveTop(round(y) - rect.height() // 2)
     rect.moveLeft(round(x) - {"lm": 0, "mm": rect.width() // 2, "rm": rect.width()}[anchor])
     draw.drawText(rect, align | Qt.AlignVCenter, text)
@@ -338,14 +350,21 @@ def render_pages(data, cfg, indices, thumbs, durations):
     draw = QPainter(home)
     draw.setRenderHint(QPainter.Antialiasing)
     draw.fillRect(home.rect(), gradient)
+    # Paint text and controls directly at output resolution. The same transform
+    # maps the logical layout to physical pixels for both HDMV and preview hits.
+    draw.setWindow(0, 0, *LAYOUT)
     draw.fillRect(88, 104, 63, 4, QColor(accent))
     label(draw, (167, 105), "F A M I L Y    A R C H I V E", font(19, "segoeuib"), accent)
     cover_title(draw, title, ink)
     summary = f"{n} scene{'s' if n != 1 else ''}     /     {engine.timestamp(sum(durations))}"
     label(draw, (89, 425), summary, fill=dim, font=font(25), anchor="lm")
 
+    def add_button(key, rect, action):
+        pixels = draw.combinedTransform().mapRect(rect)
+        buttons.append(Button(key, pixels.getRect(), action))
+
     def control(x, y, width, text, key, action):
-        buttons.append(Button(key, (x, y, width, 66), action))
+        add_button(key, QRect(x, y, width, 66), action)
         panel_rect(draw, x + 4, y + 4, width - 8, 58, 10, panel)
         label(
             draw,
@@ -369,6 +388,8 @@ def render_pages(data, cfg, indices, thumbs, durations):
         tint = QColor(bg)
         tint.setAlphaF(0.91)
         draw.fillRect(image.rect(), tint)
+        draw.setWindow(0, 0, *LAYOUT)
+        draw.setRenderHint(QPainter.SmoothPixmapTransform)
         label(
             draw,
             (76, 69),
@@ -392,15 +413,14 @@ def render_pages(data, cfg, indices, thumbs, durations):
                 break
             x, y = 73 + 385 * (k % 3), 115 + 241 * (k // 3)
             w, h = 362, 225
-            buttons.append(Button(f"clip{pos + 1}", (x, y, w, h), f"playlist:scene{pos + 1}"))
+            add_button(f"clip{pos + 1}", QRect(x, y, w, h), f"playlist:scene{pos + 1}")
             panel_rect(draw, x + 4, y + 4, w - 8, h - 8, 10, panel)
-            thumb = thumbs[pos].scaled(338, 139, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            draw.fillRect(x + 12, y + 12, 338, 139, QColor(bg))
-            draw.drawImage(
-                x + 12 + (338 - thumb.width()) // 2,
-                y + 12 + (139 - thumb.height()) // 2,
-                thumb,
-            )
+            area = QRectF(x + 12, y + 12, 338, 139)
+            draw.fillRect(area, QColor(bg))
+            target = QRectF(thumbs[pos].rect())
+            target.setSize(target.size().scaled(area.size(), Qt.KeepAspectRatio))
+            target.moveCenter(area.center())
+            draw.drawImage(target, thumbs[pos])
             panel_rect(draw, x + 21, y + 21, 57, 36, 6, bg)
             label(
                 draw,

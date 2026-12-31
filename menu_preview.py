@@ -88,8 +88,8 @@ class Canvas(QWidget):
     def hit(self, pos):
         rect = self.bounds()
         if self.page and rect.contains(pos):
-            x = (pos.x() - rect.x()) * 1280 / rect.width()
-            y = (pos.y() - rect.y()) * 720 / rect.height()
+            x = (pos.x() - rect.x()) * self.frame.width() / rect.width()
+            y = (pos.y() - rect.y()) * self.frame.height() / rect.height()
             for b in self.page.buttons:
                 left, top, w, h = b.rect
                 if left <= x < left + w and top <= y < top + h:
@@ -115,14 +115,17 @@ class Results(QObject):
 
 
 class MenuEditor(QDialog):
-    def __init__(self, parent, folder, indices, both):
+    def __init__(self, parent, folder, indices, both, *, originals=False):
         super().__init__(parent)
-        self.setWindowTitle("Blu-ray menu & preview")
+        self.setWindowTitle("1080p Blu-ray menu & preview")
         self.resize(1170, 735)
         self.folder, self.indices = folder, indices
         self.data, self.cfg = engine.load(folder), menu.read_settings(folder)
-        self.paths = discs.payload(folder, indices)[2:]
-        self.ranges = [self.data["cleaned_ranges"][i] for i in indices]
+        self.paths = (
+            [folder / "Original.mkv"] * len(indices) if originals else discs.payload(folder, indices)[2:]
+        )
+        ranges = engine.scene_ranges(self.data)
+        self.ranges = [ranges[i] for i in indices]
         self.lengths = [b - a for a, b in self.ranges]
         self.thumbs = None
         self.suggestions = {}
@@ -216,9 +219,21 @@ class MenuEditor(QDialog):
         self.zoom.hide()
         head.addWidget(self.zoom)
         self.source = QComboBox()
-        self.source.addItem("Restored video")
-        if both:
-            self.source.addItem("Original video")
+        if not originals:
+            self.source.addItem("Restored video", False)
+        if both or originals:
+            self.source.addItem("Original video", True)
+        if parent is not None:
+            prefs = parent.prefs
+            if both:
+                self.source.setCurrentIndex(int(prefs.value("menu/original", False, type=bool)))
+                self.source.currentIndexChanged.connect(
+                    lambda index: prefs.setValue("menu/original", bool(index))
+                )
+            self.zoom.setCurrentIndex(max(0, self.zoom.findData(prefs.value("menu/zoom", 0, type=int))))
+            self.zoom.currentIndexChanged.connect(
+                lambda index: prefs.setValue("menu/zoom", self.zoom.itemData(index))
+            )
         head.addWidget(self.source)
         preview.addLayout(head)
         self.stack = QStackedWidget()
@@ -256,7 +271,7 @@ class MenuEditor(QDialog):
         self.prev_frame = button("← Frame", lambda: self.step(-1))
         self.next_frame = button("Frame →", lambda: self.step(1))
         self.pick = button("Use this frame", self.use_frame, "track")
-        self.pick.setToolTip("Use the displayed restored frame for this scene’s menu thumbnail")
+        self.pick.setToolTip("Use the displayed frame for this scene’s menu thumbnail")
         for control in [self.prev_frame, self.next_frame, self.pick]:
             remote.addWidget(control)
             control.hide()
@@ -292,10 +307,11 @@ class MenuEditor(QDialog):
         results.failed.connect(self.failed)
         paths, lengths, stop = self.paths, self.lengths, self.stop
         data, cfg = self.data, {"clips": self.cfg["clips"].copy()}
+        full_cover = not self.cfg.get("photo")
 
         def load():
             try:
-                thumbs = menu.thumbnails(paths, lengths, stop, data, cfg, indices)
+                thumbs = menu.thumbnails(paths, lengths, stop, data, cfg, indices, full_cover=full_cover)
                 if not stop.is_set():
                     results.loaded.emit(thumbs)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -513,7 +529,6 @@ class MenuEditor(QDialog):
         self.started = False
         self.track = self.tracks[pos]
         self.timeline.setRange(0, self.track.count - 1)
-        self.zoom.setCurrentIndex(0)
         self.zoom.setVisible(self.track.count > self.track.rate * 10)
         self.playing = pos
         self.timeline.setPageStep(max(1, round(self.track.rate * 10)))
@@ -537,6 +552,8 @@ class MenuEditor(QDialog):
         if chosen is None:
             chosen = self.track.automatic(self.lengths[pos])
         self.loader.begin(self.track, chosen, self.thumbs[pos])
+        if self.zoom.currentData():
+            self.zoom_around(chosen if review else 0)
         self.still.display(None)
         if review:
             self.seek(chosen)
@@ -661,7 +678,7 @@ class MenuEditor(QDialog):
             self.player.errorOccurred.connect(self.media_error)
             self.player.positionChanged.connect(self.position_changed)
         pos = self.playing
-        original = self.source.currentIndex() == 1
+        original = self.source.currentData()
         path = self.folder / "Original.mkv" if original else self.paths[pos]
         a, b = self.ranges[pos]
         self.start_ms, self.end_ms = (round(a * 1000), round(b * 1000)) if original else (0, None)

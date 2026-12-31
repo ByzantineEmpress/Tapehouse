@@ -24,6 +24,7 @@ from engine import (
     clip_status_badge,
     load,
     run,
+    scene_ranges,
     timestamp,
 )
 
@@ -31,6 +32,7 @@ HERE = APP_DIR
 GB = 1_000_000_000
 RESERVE = 256_000_000
 BLOCK = 4 * 1024 * 1024
+DEFAULT_1080P = True
 
 
 def optical_profiles(letter):
@@ -115,11 +117,10 @@ def _writer_status():
     return "\n".join(lines) or "No optical drive detected. Connect a burner and refresh."
 
 
-def _selected_indices(data, clip_indices=None):
-    cleaned = data.get("cleaned") or []
+def _selected_indices(count, clip_indices=None):
     if clip_indices is None:
-        return list(range(len(cleaned)))
-    indices = sorted({int(i) for i in clip_indices if 0 <= int(i) < len(cleaned)})
+        return list(range(count))
+    indices = sorted({int(i) for i in clip_indices if 0 <= int(i) < count})
     if not indices:
         raise ValueError("Select at least one clip to put on disc.")
     return indices
@@ -134,7 +135,7 @@ def _clip_path(root, relative):
 
 def payload(folder, clip_indices=None):
     data = load(folder)
-    indices = _selected_indices(data, clip_indices)
+    indices = _selected_indices(len(data.get("cleaned") or []), clip_indices)
     root = folder.resolve()
     return [folder / "Original.mkv", folder / "tape.json"] + [
         _clip_path(root, data["cleaned"][i]) for i in indices
@@ -340,6 +341,11 @@ def _weighted_progress(emit, base, span, prefix=""):
     return _emit
 
 
+def video_rate(data):
+    mode = data.get("mode", "")
+    return (50, 1) if "50 fps" in mode or "25 fps" in mode else (60000, 1001)
+
+
 def playable(
     folder,
     output,
@@ -351,36 +357,44 @@ def playable(
     iso_name="Blu-ray Video.iso",
     label="TAPEHOUSE",
     menu=None,
+    full_hd=DEFAULT_1080P,
 ):
     from bluray_video import author, design
 
     data = load(folder)
-    indices = _selected_indices(data, clip_indices)
-    files = payload(folder, indices)[2:]
-    menu = menu or design(folder, data, indices, files, stop)
-    duration = sum(menu.durations)
     if source_kind == "original":
         original = folder / "Original.mkv"
         if not original.is_file():
             raise ValueError("Original.mkv is missing for this tape.")
-        ranges = data.get("cleaned_ranges") or []
-        if len(ranges) != len(data.get("cleaned") or []):
+        ranges = scene_ranges(data)
+        if not ranges:
             raise ValueError("Original clip timestamps are unavailable in tape.json.")
+        indices = _selected_indices(len(ranges), clip_indices)
         selected_ranges = [(float(ranges[i][0]), float(ranges[i][1])) for i in indices]
-        if any(b <= a for a, b in selected_ranges):
+        if any(not 0 <= a < b < math.inf for a, b in selected_ranges):
             raise ValueError("Invalid clip timestamp range in tape.json.")
+        files = [original] * len(indices)
+    else:
+        indices = _selected_indices(len(data.get("cleaned") or []), clip_indices)
+        files = payload(folder, indices)[2:]
+    menu = menu or design(folder, data, indices, files, stop)
+    duration = sum(menu.durations)
     # Leave room for transport packets, AC-3, mux overhead and encoder variation.
     kbps = min(16000, math.floor((capacity - RESERVE) * 8 * 0.84 / duration / 1000) - 384)
     if kbps < 3000:
         raise ValueError("Selected clips are too long for this disc at the minimum quality. Choose a larger disc or fewer clips.")
     if shutil.disk_usage(output).free < duration * (kbps + 384) * 1000 / 8 * 2.4 + RESERVE:
         raise ValueError("Not enough free space for the Blu-ray streams and disc image.")
-    pal = "50 fps" in data["mode"] or "25 fps" in data["mode"]
-    fps = "50" if pal else "60000/1001"
-    keyint = "50" if pal else "60"
+    # High-rate 1080p uses AVC level 4.2 and falls outside standard BD-Video.
+    rate = video_rate(data)
+    fps = f"{rate[0]}/{rate[1]}"
+    keyint = str(round(rate[0] / rate[1]))
+    size = "1920:1080" if full_hd else "1280:720"
+    resolution = "1080p" if full_hd else "720p"
+    encoding = f"{resolution} {round(rate[0] / rate[1], 2):g} fps H.264 ({kbps} kb/s) + AC-3 stereo"
     scale_vf = (
-        f"fps={fps},scale=1280:720:force_original_aspect_ratio=decrease:"
-        "force_divisible_by=2:reset_sar=1,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        f"fps={fps},scale={size}:force_original_aspect_ratio=decrease:"
+        f"force_divisible_by=2:reset_sar=1,pad={size}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
     disc_tag = "originals" if source_kind == "original" else "restored clips"
     with tempfile.TemporaryDirectory(dir=output) as temp:
@@ -405,13 +419,18 @@ def playable(
                 escaped = path.as_posix().replace("'", "'\\''")
                 lines.extend([f"file '{escaped}'", f"duration {length:.9f}"])
             (d / "clips.txt").write_text("\n".join(lines), encoding="utf8")
-            src_args = ["-f", "concat", "-safe", "0", "-i", "clips.txt", "-map", "0:v", "-vf", scale_vf]
+            # AAC priming can give the concat input a negative start time. Start both
+            # decoded tracks at zero so constant-rate encoding doesn't repeat frame 1.
+            src_args = [
+                "-f", "concat", "-safe", "0", "-i", "clips.txt", "-map", "0:v",
+                "-vf", f"setpts=PTS-STARTPTS,{scale_vf}", "-af", "asetpts=PTS-STARTPTS",
+            ]
             audio_map = "0:a"
         emit(
             "progress",
             {
                 "title": f"Encoding {disc_tag} Blu-ray…",
-                "detail": f"720p H.264 ({kbps} kb/s) + AC-3 stereo   ·   00:00:00 / {timestamp(duration)}",
+                "detail": f"{encoding}   ·   00:00:00 / {timestamp(duration)}",
                 "fraction": 0.0,
             },
         )
@@ -431,7 +450,7 @@ def playable(
                 "-profile:v",
                 "high",
                 "-level:v",
-                "4.1",
+                "4.2" if full_hd else "4.1",
                 "-bluray-compat",
                 "1",
                 "-aud",
@@ -476,23 +495,28 @@ def playable(
                 "progress",
                 {
                     "title": f"Encoding {disc_tag} Blu-ray…",
-                    "detail": (
-                        f"720p H.264 ({kbps} kb/s) + AC-3 stereo   ·   "
-                        f"{timestamp(n * duration)} / {timestamp(duration)}"
-                    ),
+                    "detail": f"{encoding}   ·   {timestamp(n * duration)} / {timestamp(duration)}",
                     "fraction": min(0.85, n * 0.85),
                 },
             ),
             duration,
             d,
         )
-        author(d, menu, pal, output, capacity, stop, emit, iso_name, label)
+        author(
+            d, menu, rate, output, capacity, stop, emit, iso_name, label,
+            video="1080p" if full_hd else "720",
+        )
 
 
-def two_disc_set(folder, output, capacity, stop, emit, clip_indices=None):
+def two_disc_set(
+    folder, output, capacity, stop, emit, clip_indices=None, *,
+    original_1080p=DEFAULT_1080P, restored_1080p=DEFAULT_1080P,
+):
     """Build two playable Blu-ray Video ISOs for selected clips: Originals and Restored."""
     data = load(folder)
-    indices = _selected_indices(data, clip_indices)
+    if len(data.get("cleaned_ranges") or []) != len(data.get("cleaned") or []):
+        raise ValueError("Original clip timestamps are unavailable in tape.json.")
+    indices = _selected_indices(len(data.get("cleaned") or []), clip_indices)
     from bluray_video import design
 
     menu = design(folder, data, indices, payload(folder, indices)[2:], stop)
@@ -504,6 +528,7 @@ def two_disc_set(folder, output, capacity, stop, emit, clip_indices=None):
         _weighted_progress(emit, 0.0, 0.5, "Disc 1 of 2 (Originals)  ·  "),
         clip_indices=indices,
         source_kind="original",
+        full_hd=original_1080p,
         iso_name="Originals.iso",
         label="TAPE_ORIG",
         menu=menu,
@@ -516,6 +541,7 @@ def two_disc_set(folder, output, capacity, stop, emit, clip_indices=None):
         _weighted_progress(emit, 0.5, 0.5, "Disc 2 of 2 (Restored)  ·  "),
         clip_indices=indices,
         source_kind="restored",
+        full_hd=restored_1080p,
         iso_name="Restored.iso",
         label="TAPE_RESTORED",
         menu=menu,
@@ -524,11 +550,12 @@ def two_disc_set(folder, output, capacity, stop, emit, clip_indices=None):
     ranges = data.get("cleaned_ranges") or []
     lines = [
         f"Tapehouse Two-Disc Blu-ray Set — {data.get('title', folder.name)}",
-        "Disc 1: Originals.iso (untouched footage from Original.mkv)",
-        "Disc 2: Restored.iso (restored viewing clips)",
-        "",
-        "Included clips:",
+        f"Disc 1: Originals.iso ({'1080p' if original_1080p else '720p'} from Original.mkv)",
+        f"Disc 2: Restored.iso ({'1080p' if restored_1080p else '720p'} restored clips)",
     ]
+    if original_1080p or restored_1080p:
+        lines.append("High frame rate 1080p has limited player support.")
+    lines.extend(["", "Included clips:"])
     for i in indices:
         a, b = ranges[i]
         rel = cleaned[i]
@@ -537,20 +564,34 @@ def two_disc_set(folder, output, capacity, stop, emit, clip_indices=None):
     (output / "DISC_INFO.txt").write_text("\r\n".join(lines) + "\r\n", encoding="utf8")
 
 
-def build(folder, destination, gb, video, stop, emit, clip_indices=None):
+def build(
+    folder, destination, gb, video, stop, emit, clip_indices=None, *,
+    original_1080p=DEFAULT_1080P, restored_1080p=DEFAULT_1080P,
+):
     mode = "video" if video is True else "archive" if video is False else str(video)
     suffix = {
         "archive": "-Archive-",
         "video": "-Video-",
+        "originals": "-Originals-",
         "both": "-TwoDiscs-",
     }[mode]
     output = destination / (folder.name + suffix + uuid4().hex[:6])
     output.mkdir(parents=True)
     emit("destination", output)
     if mode == "both":
-        two_disc_set(folder, output, gb * GB, stop, emit, clip_indices=clip_indices)
+        two_disc_set(
+            folder, output, gb * GB, stop, emit, clip_indices=clip_indices,
+            original_1080p=original_1080p,
+            restored_1080p=restored_1080p,
+        )
+    elif mode == "originals":
+        playable(
+            folder, output, gb * GB, stop, emit, clip_indices=clip_indices,
+            source_kind="original", iso_name="Originals.iso", label="TAPE_ORIG",
+            full_hd=original_1080p,
+        )
     elif mode == "video":
-        playable(folder, output, gb * GB, stop, emit, clip_indices=clip_indices)
+        playable(folder, output, gb * GB, stop, emit, clip_indices=clip_indices, full_hd=restored_1080p)
     else:
         archive(folder, output, gb * GB, stop, emit, clip_indices=clip_indices)
     return output

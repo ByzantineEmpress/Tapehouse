@@ -36,13 +36,18 @@ class HardwareTests(unittest.TestCase):
                 w = app.Window()
                 self.assertFalse(w.use_vm)
                 self.assertEqual(w.audio.currentText(), "AV Bridge Line In")
+                self.assertEqual(w.fmt.currentText(), engine.DEFAULT_FORMAT)
                 w.fmt.setCurrentText("576p  ·  25 fps")
-                w.config()
+                w.audio.setCurrentText(engine.SILENT)
                 w.video.setCurrentIndex(1)
                 cfg = w.config()
                 self.assertEqual(cfg.audio, "USB 2828 Audio")
                 self.assertEqual(cfg.restoration, "Fast restoration")
                 args = engine.capture_cmd(cfg)
+                self.assertEqual(args[args.index("-video_size") + 1], "1920x1080")
+                self.assertEqual(args[args.index("-framerate") + 1], "60000/1001")
+                w.fmt.setCurrentText(engine.AUTO)
+                args = engine.capture_cmd(w.config())
                 for option in (
                     "-pixel_format",
                     "-framerate",
@@ -53,7 +58,42 @@ class HardwareTests(unittest.TestCase):
                     self.assertNotIn(option, args)
                 w.video.setCurrentIndex(0)
                 self.assertEqual(w.fmt.currentText(), "576p  ·  25 fps")
+                self.assertEqual(w.audio.currentText(), engine.SILENT)
+                w.auto.setChecked(False)
+                w.video.setCurrentIndex(1)
+                w.audio.setCurrentText("AV Bridge Line In")
+                w.refresh_devices()
+                self.assertEqual(w.audio.currentText(), "AV Bridge Line In")
                 w.close()
+                qt.processEvents()
+                prefs.sync()
+                reopened = app.Window()
+                self.assertEqual(reopened.video.currentText(), "USB 2828")
+                self.assertEqual(reopened.fmt.currentText(), engine.AUTO)
+                self.assertEqual(reopened.audio.currentText(), "AV Bridge Line In")
+                self.assertFalse(reopened.auto.isChecked())
+                reopened.close()
+
+    def test_legacy_device_preferences_survive_missing_hardware(self):
+        qt = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = QSettings(str(Path(tmp) / "prefs.ini"), QSettings.IniFormat)
+            prefs.setValue("folder", tmp)
+            prefs.setValue("video", "Previous")
+            prefs.setValue("format", engine.AUTO)
+            prefs.setValue("audio", "Line In")
+            with (
+                patch.object(app, "open_settings", return_value=prefs),
+                patch.object(engine, "devices", return_value=(["New"], [])) as devices,
+            ):
+                window = app.Window()
+                self.assertEqual(window.fmt.currentText(), engine.DEFAULT_FORMAT)
+                devices.return_value = (["New", "Previous"], ["Line In"])
+                window.refresh_devices()
+                self.assertEqual(window.video.currentText(), "Previous")
+                self.assertEqual(window.fmt.currentText(), engine.AUTO)
+                self.assertEqual(window.audio.currentText(), "Line In")
+                window.close()
                 qt.processEvents()
 
     def test_optional_upscaler_install_is_separate(self):

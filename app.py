@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import shutil
 import subprocess  # nosemgrep: gitlab.bandit.B404
 import sys
@@ -689,6 +690,7 @@ class Window(QMainWindow):
         self.close_after_pause = False
         self.active_job_folder = None
         self.clip_checks = {}
+        self.clip_keys = {}
         self._syncing_clips = False
         self.job_started = 0.0
         self.job_detail = ""
@@ -852,8 +854,11 @@ class Window(QMainWindow):
         )
         self.video = combo([])
         self.audio = combo([])
-        self.video.currentTextChanged.connect(self.video_change)
+        self.video.currentTextChanged.connect(self.select_video)
         self.fmt = combo(eng.FORMATS)
+        self.fmt.setCurrentText(eng.DEFAULT_FORMAT)
+        self.fmt.currentTextChanged.connect(lambda value: self.save_input("format", value))
+        self.audio.currentTextChanged.connect(lambda value: self.save_input("audio", value))
         self.input_type = "Automatic"
         field(setup, "Video input", self.video)
         field(setup, "Audio input", self.audio)
@@ -869,6 +874,8 @@ class Window(QMainWindow):
         tape.addWidget(self.name)
         tape.addWidget(divider())
         self.auto = Switch()
+        self.auto.setChecked(self.prefs.value("capture/breaks", True, type=bool))
+        self.auto.toggled.connect(lambda enabled: self.prefs.setValue("capture/breaks", enabled))
         self.auto.toggled.connect(self.break_summary)
         tape.addLayout(row(label("Automatic breaks", "subhead"), None, self.auto))
         self.explain = label("", "hint", True)
@@ -896,20 +903,32 @@ class Window(QMainWindow):
         right.addStretch(1)
         layout.addLayout(right, 4)
 
+    def select_video(self, video):
+        self.prefs.setValue("capture/video", video)
+        self.video_change()
+
+    def save_input(self, key, value):
+        if value and self.video.currentText() not in ("", eng.DEMO):
+            self.prefs.setValue("capture/video", self.video.currentText())
+            self.prefs.setValue(self.device_key(key), value)
+
     def video_change(self):
         video = self.video.currentText()
         demo = video == eng.DEMO
         if video and not demo:
             same = video == self.prefs.value("video", "")
-            fmt = self.prefs.value(self.device_key("format"), self.prefs.value("format") if same else eng.AUTO)
-            self.fmt.setCurrentText(fmt if fmt in eng.FORMATS else eng.AUTO)
+            fmt = self.prefs.value(self.device_key("format"), self.prefs.value("format") if same else None)
             self.input_type = self.prefs.value(self.device_key("type"), "Automatic")
             if self.input_type not in eng.INPUT_TYPES:
                 self.input_type = "Automatic"
             audio = self.prefs.value(self.device_key("audio"), self.prefs.value("audio", "") if same else "")
             if self.audio.findText(audio) < 0:
                 audio = eng.matching_audio(video, self.audio_inputs)
-            self.audio.setCurrentIndex(self.audio.findText(audio))
+            # Device discovery and temporary fallbacks must not replace saved choices.
+            with QSignalBlocker(self.fmt), QSignalBlocker(self.audio):
+                self.fmt.setCurrentText(fmt if fmt in eng.FORMATS else eng.DEFAULT_FORMAT)
+                self.audio.setCurrentIndex(self.audio.findText(audio))
+            self.size_summary()
         self.audio.setEnabled(not demo)
         self.fmt.setEnabled(not demo)
         if hasattr(self, "auto"):
@@ -926,20 +945,17 @@ class Window(QMainWindow):
             error = f"Unable to list inputs. {exc}"
             video, audio = [], []
         self.audio_inputs = audio
-        self.audio.clear()
-        self.audio.addItems([*audio, eng.SILENT])
-        self.audio.setPlaceholderText("Select audio or record silence")
-        current = self.video.currentText() or self.prefs.value("video", "")
-        self.video.blockSignals(True)
-        self.video.clear()
-        self.video.addItems([*video, eng.DEMO])
-        if current in video:
-            self.video.setCurrentText(current)
-        self.video.blockSignals(False)
+        preferred = self.prefs.value("capture/video", self.prefs.value("video", ""))
+        with QSignalBlocker(self.audio), QSignalBlocker(self.video):
+            self.audio.clear()
+            self.audio.addItems([*audio, eng.SILENT])
+            self.audio.setPlaceholderText("Select audio or record silence")
+            self.video.clear()
+            self.video.addItems([*video, eng.DEMO])
+            if preferred in video or preferred == eng.DEMO:
+                self.video.setCurrentText(preferred)
         self.video_change()
-        if video:
-            self.size_summary()
-        else:
+        if not video:
             self.status.setText(
                 error or "No capture card detected. Try Demo tape or import a recording in Library."
             )
@@ -1352,15 +1368,14 @@ class Window(QMainWindow):
             encoder=self.encoder,
             **self.cleanup_settings,
         )
-        if cfg.video != eng.DEMO:
-            self.prefs.setValue(self.device_key("format"), cfg.mode)
-            self.prefs.setValue(self.device_key("audio"), cfg.audio)
-            for key, val in [("video", cfg.video), ("audio", cfg.audio), ("format", cfg.mode)]:
-                self.prefs.setValue(key, val)
-        else:
+        if cfg.video == eng.DEMO:
             cfg.audio = "Generated tone"
             cfg.mode = "360p  ·  30 fps"
             cfg.stop_after = 6
+        else:
+            self.save_input("format", cfg.mode)
+            if not self.prefs.contains(self.device_key("audio")):
+                self.save_input("audio", cfg.audio)
         return cfg
 
     def library_page(self):
@@ -1413,6 +1428,7 @@ class Window(QMainWindow):
         )
         self.directory = button("Show files", lambda: open_path(self.selected()), "folder")
         ui.addLayout(row(self.original, self.directory, None))
+        self.clip_heading = label("Cleaned clips", "subhead")
         self.regen_clip = button("Regenerate selected", self.regenerate_selected_clip, "refresh")
         self.regen_clip.setToolTip(
             "Restore or regenerate all checked clips in one resumable batch from Original.mkv"
@@ -1421,7 +1437,7 @@ class Window(QMainWindow):
         self.compare.setToolTip("Play the selected clip beside the original and switch audio")
         ui.addLayout(
             row(
-                label("Cleaned clips", "subhead"),
+                self.clip_heading,
                 button("All", lambda: self.set_library_checks(True), style="plain"),
                 button("None", lambda: self.set_library_checks(False), style="plain"),
                 None,
@@ -1433,10 +1449,11 @@ class Window(QMainWindow):
         self.clips = QListWidget()
         self.clips.itemDoubleClicked.connect(lambda _: self.play_clip())
         self.clips.itemChanged.connect(self.library_clip_checked)
+        self.clips.currentRowChanged.connect(self.remember_clip)
         ui.addWidget(self.clips)
         self.play = button("Play clip", self.play_clip, "play")
         self.reclean = button("Regenerate all", self.clean_again, "refresh")
-        self.to_disc = button("Create disc", lambda: self.switch(2), "disc", "main")
+        self.to_disc = button("Create disc", self.open_selected_disc, "disc", "main")
         ui.addLayout(row(self.play, self.reclean, None, self.to_disc))
         layout.addWidget(detail, 7)
 
@@ -1455,15 +1472,26 @@ class Window(QMainWindow):
         open_path(self.root)
 
     def refresh_library(self):
-        current = self.latest or self.selected()
-        prev_disc = self.disc_tape.currentData()
+        current = self.latest or self.selected() or Path(self.prefs.value("library/tape", ""))
+        prev_disc = self.latest or self.disc_tape.currentData() or Path(self.prefs.value("disc/tape", ""))
         self.latest = None
         with QSignalBlocker(self.list), QSignalBlocker(self.disc_tape):
-            self._populate_tapes(current, prev_disc)
+            self._populate_tapes(current)
             self.select()
+            self.choose_disc_tape(prev_disc)
         self.populate_disc_clips()
 
-    def _populate_tapes(self, current, prev_disc):
+    def choose_disc_tape(self, tape):
+        for i in range(self.disc_tape.count()):
+            if self.disc_tape.itemData(i) == tape:
+                self.disc_tape.setCurrentIndex(i)
+                break
+
+    def open_selected_disc(self):
+        self.choose_disc_tape(self.selected())
+        self.switch(2)
+
+    def _populate_tapes(self, current):
         self.list.clear()
         self.tapes = []
         self.disc_tape.clear()
@@ -1485,20 +1513,27 @@ class Window(QMainWindow):
                 continue
             self.tapes.append(p.parent)
             self.list.addItem(text)
-            if d.get("cleaned"):
+            if d.get("cleaned") or self.has_original_scenes(p.parent, d):
                 self.disc_tape.addItem(f"{d['title']}   ·   {d['created'][:10]}", p.parent)
-        if prev_disc is not None:
-            for i in range(self.disc_tape.count()):
-                if self.disc_tape.itemData(i) == prev_disc:
-                    self.disc_tape.setCurrentIndex(i)
-                    break
         self.list.setCurrentRow(self.tapes.index(current) if current in self.tapes else 0)
 
-    def _clip_item(self, d, index, checked):
-        rel = d["cleaned"][index]
-        a, b = d["cleaned_ranges"][index]
-        info = eng.clip_restoration_info(d, rel)
-        badge, tip, kind = eng.clip_status_badge(info)
+    @staticmethod
+    def has_original_scenes(folder, data):
+        return bool(
+            data.get("status") != "Incomplete"
+            and eng.scene_ranges(data)
+            and (folder / "Original.mkv").is_file()
+        )
+
+    def _clip_item(self, d, index, checked, *, original=False):
+        a, b = eng.scene_ranges(d)[index]
+        if original:
+            rel = "Original.mkv"
+            badge, tip, kind = "Original", "Recorded video and audio without restoration", "unrestored"
+        else:
+            rel = d["cleaned"][index]
+            info = eng.clip_restoration_info(d, rel)
+            badge, tip, kind = eng.clip_status_badge(info)
         item = QListWidgetItem(
             f"Clip {index + 1:02}    {eng.timestamp(a)} – {eng.timestamp(b)}    ·    {badge}"
         )
@@ -1515,14 +1550,25 @@ class Window(QMainWindow):
         item.setForeground(QColor(color))
         return item
 
-    def _checked_set(self, tape, count):
-        saved = self.clip_checks.get(tape)
-        if saved is None:
-            saved = set(range(count))
-            self.clip_checks[tape] = saved
-        else:
-            saved.intersection_update(range(count))
-        return saved
+    def _checked_set(self, tape, data, count):
+        # A full-tape render can replace several scenes. Never transfer checks
+        # to different footage just because the new clips have the same indices.
+        identity = (tape, data.get("created"), eng.scene_ranges(data)[:count])
+        key = "clips/" + hashlib.sha256(repr(identity).encode()).hexdigest()
+        self.clip_keys[tape] = key
+        bits = self.prefs.value(key + "/checks", "")
+        if len(bits) != count or set(bits) - {"0", "1"}:
+            bits = "1" * count
+        self.clip_checks[tape] = {i for i, bit in enumerate(bits) if bit == "1"}
+        return self.clip_checks[tape]
+
+    def remember_checks(self, tape, count):
+        bits = "".join("1" if i in self.clip_checks[tape] else "0" for i in range(count))
+        self.prefs.setValue(self.clip_keys[tape] + "/checks", bits)
+
+    def remember_clip(self, row):
+        if row >= 0 and not self._syncing_clips:
+            self.prefs.setValue(self.clip_keys[self.selected()] + "/row", row)
 
     def _update_disc_button(self, tape, count):
         if not tape or not count:
@@ -1532,11 +1578,11 @@ class Window(QMainWindow):
             self.regen_clip.setEnabled(False)
             return
         checked = len(self.clip_checks[tape])
-        has_orig = (tape / "Original.mkv").is_file()
         self.to_disc.setEnabled(checked > 0)
         self.to_disc.setText(f"Create disc ({checked})" if 0 < checked < count else "Create disc")
-        self.regen_clip.setEnabled(has_orig and checked > 0)
-        self.regen_clip.setText(f"Regenerate ({checked})" if checked > 0 else "Regenerate selected")
+        regenerate = self.can_regenerate and checked > 0
+        self.regen_clip.setEnabled(regenerate)
+        self.regen_clip.setText(f"Regenerate ({checked})" if regenerate else "Regenerate selected")
 
     def set_library_checks(self, state):
         p = self.selected()
@@ -1545,7 +1591,10 @@ class Window(QMainWindow):
         self._set_all_checks(p, self.clips.count(), state)
 
     def _set_all_checks(self, tape, count, state):
+        if not count:
+            return
         self.clip_checks[tape] = set(range(count)) if state else set()
+        self.remember_checks(tape, count)
         for widget, folder in ((self.clips, self.selected()), (self.disc_clips, self.disc_tape.currentData())):
             if folder == tape:
                 with QSignalBlocker(widget):
@@ -1570,6 +1619,7 @@ class Window(QMainWindow):
             chosen.add(int(idx))
         else:
             chosen.discard(int(idx))
+        self.remember_checks(p, self.clips.count())
         self._update_disc_button(p, self.clips.count())
         if self.disc_tape.currentData() == p:
             if int(idx) >= self.disc_clips.count():
@@ -1597,8 +1647,10 @@ class Window(QMainWindow):
         for w in (self.directory, self.edit, self.delete):
             w.setEnabled(bool(p))
         ready = bool(d.get("cleaned"))
+        original_only = bool(p and not ready and self.has_original_scenes(p, d))
+        self.clip_heading.setText("Original scenes" if original_only else "Cleaned clips")
         self.reclean.setText("Regenerate all" if ready else "Restore tape")
-        has_ranges = bool(original and ready and d.get("cleaned_ranges"))
+        self.can_regenerate = bool(original and ready and d.get("cleaned_ranges"))
         if p in self.queue:
             self.delete.setEnabled(False)
             self.delete.setToolTip("Remove this tape from the restoration queue before deleting it.")
@@ -1607,16 +1659,15 @@ class Window(QMainWindow):
         self.reclean.setToolTip(
             "Regenerate restored clips from Original.mkv. Existing files stay in the tape folder."
         )
-        self.to_disc.setEnabled(ready)
         self.play.setEnabled(ready)
-        self.compare.setEnabled(has_ranges)
-        self.regen_clip.setEnabled(has_ranges)
+        self.compare.setEnabled(self.can_regenerate)
         if not p:
             self.title.setText("No tapes yet")
             self.info.setText("Record a tape, import an existing recording or try the demo.")
             self.summary.clear()
             self._update_disc_button(None, 0)
             return
+        self.prefs.setValue("library/tape", str(p))
         self.title.setText(d["title"])
         size = (p / "Original.mkv").stat().st_size / 1e9 if original else 0
         rest_summary = eng.tape_restoration_summary(d)
@@ -1645,27 +1696,24 @@ class Window(QMainWindow):
             self.resume_panel.show()
         else:
             self.resume_panel.hide()
-        cleaned = d.get("cleaned") or []
-        ranges = d.get("cleaned_ranges") or []
-        count = min(len(cleaned), len(ranges))
-        checked = self._checked_set(p, count)
+        ranges = eng.scene_ranges(d)
+        count = len(ranges) if original_only else min(len(d.get("cleaned") or []), len(ranges))
+        checked = self._checked_set(p, d, count)
         self._syncing_clips = True
         try:
             for i in range(count):
-                self.clips.addItem(self._clip_item(d, i, i in checked))
+                self.clips.addItem(self._clip_item(d, i, i in checked, original=original_only))
         finally:
             self._syncing_clips = False
-        self.clips.setCurrentRow(0)
+        row_index = self.prefs.value(self.clip_keys[p] + "/row", 0, type=int)
+        self.clips.setCurrentRow(row_index if 0 <= row_index < count else 0)
         self._update_disc_button(p, count)
-        if ready:
-            for i in range(self.disc_tape.count()):
-                if self.disc_tape.itemData(i) == p:
-                    self.disc_tape.setCurrentIndex(i)
-                    break
+        if ready or original_only:
+            self.choose_disc_tape(p)
 
     def play_clip(self):
         p = self.selected()
-        if p and self.clips.currentRow() >= 0:
+        if p and self.play.isEnabled() and self.clips.currentRow() >= 0:
             target = (p / eng.load(p)["cleaned"][self.clips.currentRow()]).resolve()
             if target.suffix == ".mp4" and target.is_relative_to(p.resolve()):
                 open_path(target)
@@ -1673,8 +1721,10 @@ class Window(QMainWindow):
     def show_comparison(self, pair):
         dialog = Comparison(self, pair)
         try:
+            dialog.select_audio(int(self.prefs.value("compare/cleaned", True, type=bool)))
             dialog.exec()
         finally:
+            self.prefs.setValue("compare/cleaned", bool(dialog.track))
             dialog.shutdown()
             dialog.deleteLater()
 
@@ -1761,8 +1811,7 @@ class Window(QMainWindow):
         p = self.selected()
         if not p:
             return
-        count = self.clips.count()
-        checked = sorted(self._checked_set(p, count))
+        checked = sorted(self.clip_checks[p])
         if not checked:
             return
         idx = self.clips.currentRow()
@@ -1781,7 +1830,9 @@ class Window(QMainWindow):
         dlg.setWindowTitle("Regenerate clips from original")
         ui = box(False, 14, 24)
         dlg.setLayout(ui)
-        settings = restoration_fields(ui, {**self.cleanup_settings, **d}, self.use_vm)
+        key = self.clip_keys[p] + "/restore/"
+        previous = self.prefs.value(key + "options", {})
+        settings = restoration_fields(ui, {**self.cleanup_settings, **d, **previous}, self.use_vm)
         ui.addWidget(
             label(
                 "Original.mkv is never modified; old cleaned versions stay in the folder until deleted.",
@@ -1802,6 +1853,8 @@ class Window(QMainWindow):
             when.setTime(zero.addSecs(int(cleaned_ranges[clip_index][0])))
         elif d.get("clips"):
             when.setTime(zero.addSecs(int(d["clips"][0][0])))
+        if not sel and clip_index is None:
+            when.setTime(zero.addSecs(self.prefs.value(key + "start", zero.secsTo(when.time()), type=int)))
         ui.addWidget(label("Preview start", "caption"))
         ui.addLayout(row((when, 1), button("Preview 10 seconds", lambda: dlg.done(2), "play")))
         modes = []
@@ -1834,7 +1887,8 @@ class Window(QMainWindow):
             modes.append(("All detected scenes", ("scenes", None)))
         modes.append(("Full tape (one clip)", ("full", None)))
         ranges = combo([m[0] for m in modes])
-        ranges.setCurrentIndex(0)
+        if not sel and clip_index is None and self.prefs.value(key + "range") == "full":
+            ranges.setCurrentIndex(len(modes) - 1)
         ranges.setEnabled(len(modes) > 1)
         field(ui, "What to regenerate", ranges)
         ui.addLayout(
@@ -1845,6 +1899,10 @@ class Window(QMainWindow):
             return
         opts = settings()
         kind, target_sel = modes[ranges.currentIndex()][1]
+        self.prefs.setValue(key + "options", opts)
+        if not sel and clip_index is None:
+            self.prefs.setValue(key + "start", zero.secsTo(when.time()))
+            self.prefs.setValue(key + "range", kind)
         full = kind == "full"
         sample = zero.secsTo(when.time()) if action == 2 else None
         if sample is None and eng.find_resumable_job(p):
@@ -1937,20 +1995,36 @@ class Window(QMainWindow):
         setup, ui = panel(22, 12)
         ui.addLayout(row(glyph("disc", CORAL, 22), label("Create a Blu-ray", "heading"), None))
         self.disc_tape = combo([])
-        self.kind = combo(
-            [
-                "Archive  ·  Original + cleaned clips",
-                "Blu-ray Video  ·  Restored clips",
-                "Two Blu-ray discs  ·  Originals + Restored",
-            ]
-        )
+        self.kind = combo([])
+        self.kind.addItem("Archive  ·  Original + cleaned clips", "archive")
+        self.kind.addItem("Blu-ray Video  ·  Restored clips", "video")
+        self.kind.addItem("Two Blu-ray discs  ·  Originals + Restored", "both")
+        self.kind.addItem("Blu-ray Video  ·  Originals only", "originals")
+        self.kind.setCurrentIndex(max(0, self.kind.findData(self.prefs.value("disc/mode", "archive"))))
         self.capacity = combo(["25 GB", "50 GB", "100 GB  ·  BDXL"])
+        self.restore_capacity()
         self.dest = QLineEdit()
         self.dest.setReadOnly(True)
         self.dest.setPlaceholderText("Choose a folder for the ISO files")
+        destination = self.prefs.value("disc/destination", "")
+        if destination and Path(destination).is_dir():
+            self.dest.setText(destination)
         field(ui, "Tape", self.disc_tape)
         field(ui, "Disc type", self.kind)
         field(ui, "Disc capacity", self.capacity)
+        self.original_1080p = QCheckBox("1080p originals")
+        self.restored_1080p = QCheckBox("1080p restored clips")
+        for option, key in (
+            (self.original_1080p, "disc/original_1080p"),
+            (self.restored_1080p, "disc/restored_1080p"),
+        ):
+            option.setChecked(self.prefs.value(key, discs.DEFAULT_1080P, type=bool))
+            option.setToolTip(
+                "1080p at 59.94 or 50 fps exceeds standard Blu-ray Video. Uncheck for 720p."
+            )
+            option.toggled.connect(lambda enabled, key=key: self.prefs.setValue(key, enabled))
+            option.toggled.connect(self.estimate_disc)
+            ui.addWidget(option)
         self.disc_clip_summary = label("", "hint")
         ui.addLayout(
             row(
@@ -1977,8 +2051,9 @@ class Window(QMainWindow):
         self.create = button("Create disc image", self.make_disc, "disc", "main")
         ui.addWidget(self.create)
         self.disc_tape.currentIndexChanged.connect(self.populate_disc_clips)
-        for w in [self.kind, self.capacity]:
-            w.currentIndexChanged.connect(self.estimate_disc)
+        self.kind.currentIndexChanged.connect(self.change_disc_mode)
+        self.capacity.currentIndexChanged.connect(self.change_capacity)
+        self.dest.textChanged.connect(self.change_destination)
         layout.addWidget(setup, 6)
         guide, ui = panel(22, 12)
         self.check_writer = button("Refresh", self.refresh_writer, "refresh", "plain")
@@ -1990,7 +2065,7 @@ class Window(QMainWindow):
         for title, copy in [
             (
                 "01   Choose a format",
-                "Archive stores files and checksums. Video discs include Play All and Scene Selection. Both discs in a set share the same menu.",
+                "Archive stores files and checksums. Choose original or restored video for one playable disc, or create both with matching menus.",
             ),
             (
                 "02   Check your media",
@@ -2036,7 +2111,28 @@ class Window(QMainWindow):
         path = QFileDialog.getExistingDirectory(self, "Save disc images in", str(self.root))
         if path:
             self.dest.setText(path)
-            self.estimate_disc()
+
+    def change_destination(self, path):
+        self.prefs.setValue("disc/destination", path)
+        self.estimate_disc()
+
+    def change_disc_mode(self):
+        self.prefs.setValue("disc/mode", self.disc_mode())
+        self.restore_capacity()
+        self.populate_disc_clips()
+
+    def capacity_key(self):
+        return "disc/archive_gb" if self.disc_mode() == "archive" else "disc/video_gb"
+
+    def restore_capacity(self):
+        gb = self.prefs.value(self.capacity_key(), 25, type=int)
+        sizes = [25, 50, 100] if self.disc_mode() == "archive" else [25, 50]
+        with QSignalBlocker(self.capacity):
+            self.capacity.setCurrentIndex(sizes.index(gb) if gb in sizes else 0)
+
+    def change_capacity(self):
+        self.prefs.setValue(self.capacity_key(), self.gb())
+        self.estimate_disc()
 
     def populate_disc_clips(self):
         p = self.disc_tape.currentData()
@@ -2054,15 +2150,36 @@ class Window(QMainWindow):
             self.disc_clip_summary.setText("")
             self.estimate_disc()
             return
+        self.prefs.setValue("disc/tape", str(p))
         cleaned = d.get("cleaned") or []
-        ranges = d.get("cleaned_ranges") or []
-        count = min(len(cleaned), len(ranges))
-        checked = self._checked_set(p, count)
+        ranges = eng.scene_ranges(d)
+        has_original = self.has_original_scenes(p, d)
+        num, den = discs.video_rate(d)
+        rate = f"{round(num / den, 2):g} fps  ·  Limited player support"
+        self.original_1080p.setText(f"1080p originals at {rate}")
+        self.restored_1080p.setText(f"1080p restored clips at {rate}")
+        available = {
+            "archive": bool(has_original and cleaned),
+            "video": bool(cleaned),
+            "both": bool(has_original and cleaned),
+            "originals": has_original,
+        }
+        with QSignalBlocker(self.kind):
+            for i in range(self.kind.count()):
+                self.kind.model().item(i).setEnabled(available[self.kind.itemData(i)])
+            preferred = self.prefs.value("disc/mode", "archive")
+            if not available.get(preferred):
+                preferred = "originals" if has_original else "video"
+            self.kind.setCurrentIndex(self.kind.findData(preferred))
+        self.restore_capacity()
+        originals = self.disc_mode() == "originals"
+        count = len(ranges) if originals else min(len(cleaned), len(ranges))
+        checked = self._checked_set(p, d, count)
         self.disc_ranges = ranges
         self.archive_estimate = discs.ArchiveEstimate(p, cleaned)
         try:
             for i in range(count):
-                self.disc_clips.addItem(self._clip_item(d, i, i in checked))
+                self.disc_clips.addItem(self._clip_item(d, i, i in checked, original=originals))
         finally:
             self._syncing_clips = False
         self.estimate_disc()
@@ -2087,6 +2204,7 @@ class Window(QMainWindow):
             chosen.add(int(idx))
         else:
             chosen.discard(int(idx))
+        self.remember_checks(p, self.disc_clips.count())
         if self.selected() == p:
             self._syncing_clips = True
             try:
@@ -2103,7 +2221,14 @@ class Window(QMainWindow):
         return sorted(self.clip_checks[self.disc_tape.currentData()])
 
     def disc_mode(self):
-        return ["archive", "video", "both"][self.kind.currentIndex()]
+        return self.kind.currentData()
+
+    def disc_hd_options(self):
+        mode = self.disc_mode()
+        return (
+            mode in ("originals", "both") and self.original_1080p.isChecked(),
+            mode in ("video", "both") and self.restored_1080p.isChecked(),
+        )
 
     def edit_disc_menu(self):
         from menu_preview import MenuEditor
@@ -2113,7 +2238,8 @@ class Window(QMainWindow):
         if not tape or not chosen:
             return
         try:
-            editor = MenuEditor(self, tape, chosen, self.disc_mode() == "both")
+            mode = self.disc_mode()
+            editor = MenuEditor(self, tape, chosen, mode == "both", originals=mode == "originals")
             if editor.exec():
                 self.status.setText(
                     "Menu saved for this tape. Create a new image to include your changes."
@@ -2124,7 +2250,9 @@ class Window(QMainWindow):
 
     def estimate_disc(self):
         mode = self.disc_mode()
-        video = mode in ("video", "both")
+        video = mode != "archive"
+        self.original_1080p.setVisible(mode in ("originals", "both"))
+        self.restored_1080p.setVisible(mode in ("video", "both"))
         self.capacity.model().item(2).setEnabled(not video)
         if video and self.capacity.currentIndex() == 2:
             self.capacity.setCurrentIndex(0)
@@ -2137,20 +2265,29 @@ class Window(QMainWindow):
         self.create.setText("Create disc images" if mode == "both" else "Create disc image")
         self.create.setEnabled(bool(p and self.dest.text() and selected))
         if not p:
-            self.estimate.setText("Finish cleaning a tape in the library to enable disc creation.")
+            self.estimate.setText("Record or import a tape in the library to enable disc creation.")
         elif not selected:
             self.estimate.setText("Select at least one clip to include on disc.")
-        elif mode == "both":
+        elif video:
             ranges = self.disc_ranges
             dur = sum(ranges[i][1] - ranges[i][0] for i in selected if i < len(ranges))
+            images = {
+                "both": "2 Blu-ray Video images · Originals.iso + Restored.iso",
+                "originals": "1 Blu-ray Video image · Originals.iso",
+                "video": "1 Blu-ray Video image · Blu-ray Video.iso",
+            }[mode]
+            original_hd, restored_hd = self.disc_hd_options()
+            resolution = "1080p" if original_hd or restored_hd else "720p"
+            if mode == "both" and original_hd != restored_hd:
+                resolution = (
+                    "1080p originals + 720p restored" if original_hd else "720p originals + 1080p restored"
+                )
+            note = ""
+            if original_hd or restored_hd:
+                note = "\nOutside standard Blu-ray Video. Test on your player with a rewritable BD-RE first."
             self.estimate.setText(
-                f"2 Blu-ray Video images ({eng.timestamp(dur)} each): Originals.iso + Restored.iso. 720p H.264 + AC-3 stereo."
-            )
-        elif mode == "video":
-            ranges = self.disc_ranges
-            dur = sum(ranges[i][1] - ranges[i][0] for i in selected if i < len(ranges))
-            self.estimate.setText(
-                f"1 Blu-ray Video image ({len(selected)} clip{'s' if len(selected) != 1 else ''}, {eng.timestamp(dur)}). 720p H.264 + AC-3 stereo."
+                f"{images} · {eng.timestamp(dur)}{' each' if mode == 'both' else ''} · "
+                f"{resolution} H.264 + AC-3 stereo · 1080p menus{note}"
             )
         else:
             try:
@@ -2174,8 +2311,12 @@ class Window(QMainWindow):
             self.disc_mode(),
             self.selected_disc_clips(),
         )
+        original_hd, restored_hd = self.disc_hd_options()
         self.start_job(
-            "disc", lambda stop, emit: discs.build(p, dest, gb, mode, stop, emit, clip_indices=chosen)
+            "disc", lambda stop, emit: discs.build(
+                p, dest, gb, mode, stop, emit, clip_indices=chosen,
+                original_1080p=original_hd, restored_1080p=restored_hd,
+            )
         )
 
     def burn_specific(self, filename):
@@ -2692,6 +2833,8 @@ class Window(QMainWindow):
             return
         if kind == "destination":
             self.result = value
+            self.burn_originals.hide()
+            self.burn_restored.hide()
             return
         if kind == "sample":
             self.pending_sample = value
@@ -2730,7 +2873,7 @@ class Window(QMainWindow):
             )
         elif mode == "import":
             self.refresh_library()
-            message = "Recording imported. Choose Restore tape to preview or clean it."
+            message = "Recording imported. Choose Create disc for original video or Restore tape to clean it."
         elif mode == "cleanup":
             message = (
                 "Preview ready. Your saved clips are unchanged."
@@ -2738,18 +2881,16 @@ class Window(QMainWindow):
                 else "Cleanup complete. Your original is unchanged."
             )
         elif mode == "disc":
-            two = bool(
-                self.result
-                and (self.result / "Originals.iso").is_file()
-                and (self.result / "Restored.iso").is_file()
-            )
-            self.burn_originals.setVisible(two)
+            originals = bool(self.result and (self.result / "Originals.iso").is_file())
+            two = originals and (self.result / "Restored.iso").is_file()
+            self.burn_originals.setVisible(originals)
             self.burn_restored.setVisible(two)
-            message = (
-                f"Both Blu-ray images ready (Originals.iso + Restored.iso)   ·   {self.result}"
-                if two
-                else f"Disc images ready   ·   {self.result}"
-            )
+            if two:
+                message = f"Both Blu-ray images ready (Originals.iso + Restored.iso)   ·   {self.result}"
+            elif originals:
+                message = f"Originals.iso ready   ·   {self.result}"
+            else:
+                message = f"Disc images ready   ·   {self.result}"
             open_path(self.result)
         else:
             message = ""

@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import numpy as np
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 APP_ID = "ByzantineEmpress.Tapehouse"
 
 
@@ -71,6 +71,7 @@ if os.name == "nt":
 DEMO = "Demo tape • simulated signal"
 WIDTH, HEIGHT, RATE = 640, 360, 5
 AUTO = "Automatic · device default"
+DEFAULT_FORMAT = "1080p  ·  59.94 fps"
 SILENT = "No audio · record silence"
 INPUT_TYPES = {
     "Automatic": [],
@@ -82,7 +83,7 @@ INPUT_TYPES = {
 FORMATS = {
     AUTO: (None, None),
     "720p  ·  59.94 fps": ("1280x720", "60000/1001"),
-    "1080p  ·  59.94 fps": ("1920x1080", "60000/1001"),
+    DEFAULT_FORMAT: ("1920x1080", "60000/1001"),
     "720p  ·  50 fps": ("1280x720", "50"),
     "1080p  ·  50 fps": ("1920x1080", "50"),
     "720p  ·  29.97 fps": ("1280x720", "30000/1001"),
@@ -155,7 +156,7 @@ def matching_audio(video, inputs):
 class Settings:
     video: str = DEMO
     audio: str = ""
-    mode: str = next(iter(FORMATS))
+    mode: str = DEFAULT_FORMAT
     title: str = ""
     notes: str = ""
     auto: bool = True
@@ -1241,6 +1242,17 @@ def clean(
         result = dest
     shutil.rmtree(job_dir, ignore_errors=True)
     return result
+
+
+def scene_ranges(data):
+    """Keep disc scenes aligned with the library, even before the first restoration."""
+    if data.get("cleaned") or data.get("cleaned_ranges"):
+        return data.get("cleaned_ranges") or []
+    ranges = data.get("clips")
+    if ranges:
+        return ranges
+    duration = data.get("duration", 0)
+    return [[0, duration]] if duration > 0 else []
 
 
 def clip_restoration_info(data, rel_path):

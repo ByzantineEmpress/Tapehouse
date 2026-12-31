@@ -156,12 +156,17 @@ def analyze(track, context, stop, progress, *, local_port=None, model=""):
             progress("Sampling pictures across the scene…")
             header = {"context": context[:800], "pictures": samples(track, stop)}
             packet(remote, json.dumps(header).encode())
+            interval = []
+            if track.span:
+                start, end = track.span
+                interval = ["-ss", f"{start:.6f}", "-t", f"{end - start:.6f}"]
             command = engine.FF + [
                 "-v",
                 "error",
                 "-nostdin",
                 "-threads",
                 "1",
+                *interval,
                 "-i",
                 str(track.path),
                 "-map",
@@ -184,7 +189,7 @@ def analyze(track, context, stop, progress, *, local_port=None, model=""):
                     progress(f"Transcribing through {engine.timestamp(elapsed)}…")
                     packet(remote, audio)
                 if decoder.wait() or not elapsed:
-                    raise ValueError("Cannot decode this scene’s audio. Check the restored clip.")
+                    raise ValueError("Cannot decode this scene’s audio. Check the recording.")
             progress("Comparing pictures and speech…")
             return packet(remote, b"")["result"]
     except (OSError, ValueError, KeyError, sp.SubprocessError) as exc:

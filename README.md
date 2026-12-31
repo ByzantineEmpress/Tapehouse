@@ -22,7 +22,7 @@ Both downloads bundle FFmpeg and DirectML runtime support, so Python and separat
 | No capture hardware | Select **Demo tape** and press **Start recording**. The demo simulates two scenes and stops automatically. |
 | A recording from another app, capture box or computer | Open **Library → Import recording**. Select a video, then choose **Restore tape** to preview or clean it. |
 | A composite or S-Video USB adapter | Select its video and audio inputs and try **Automatic**. For common SD sources, try 480 at 29.97 fps or 576 at 25 fps. |
-| An HDMI capture card | Match the converter output, starting with **Automatic**. Use **Start preview** and check the picture and audio meter. |
+| An HDMI capture card | New inputs default to **1080p at 59.94 fps**. Match the converter output or choose **Automatic** for the driver default. Use **Start preview** and check the picture and audio meter. |
 | A PC with integrated graphics or no suitable GPU | Keep **Fast restoration**. For software encoding, choose **Hardware → CPU**. |
 
 ![Capture screen](Capture.png)
@@ -34,7 +34,7 @@ If WinGet is unavailable, install [64-bit Python 3.14](https://www.python.org/do
 ### Hardware and troubleshooting
 
 - **No card listed** — Close other capture software, connect the device, install its Windows driver and click refresh. If the device only works in its own app, record there and import the result.
-- **Black picture or dropped frames** — Try a lower frame rate or resolution. **Hardware** lets you select MJPEG, YUY2, NV12 or UYVY. Automatic leaves the input encoding to the driver. Tapehouse remembers the format and audio input for each video device after preview or capture.
+- **Black picture or dropped frames** — Try **Automatic** or a lower frame rate or resolution. **Hardware** lets you select MJPEG, YUY2, NV12 or UYVY. Automatic leaves the input encoding to the driver. Tapehouse remembers each card’s format and audio input as soon as you choose them.
 - **No sound** — Check the audio input. A USB line input can have a different name from the video device. Mono and stereo devices can use their native sample rate. For silent tapes, explicitly choose **No audio · record silence**.
 - **Slow recording** — Open **Hardware → Check encoders** to test sample frames at the selected size (1080p for Automatic). Automatic tries NVIDIA NVENC, Intel Quick Sync, AMD AMF, then software H.264. Selecting a particular GPU also falls back to CPU if the sample fails. If the actual recording fails, select CPU and try a short recording again.
 - **Importing files** — Tapehouse copies the first video and audio tracks into a new MKV without recompressing the picture. It adds silence when needed. The source stays in place. Allow space for a copy and the restored clips. Imports start as one scene. Use a finished file with streams compatible with MKV, even pixel dimensions and a normal video frame rate.
@@ -55,11 +55,13 @@ The optional installer downloads and verifies [DRUNet](https://github.com/Amusem
 
 1. Connect your VCR to the capture adapter, using an HDMI converter if needed. Close other programs using the card.
 2. Click the free-space indicator at the top right to choose a recording folder. The default is **Videos\Tapehouse**. Use a local drive with ample free space. Changing the folder switches the library without moving previous recordings.
-3. Select your capture card's video and audio inputs. Start with Automatic or match the capture format to the converter. Try **720p at 59.94 fps** for a 720p NTSC converter or **720p at 50 fps** for 720p PAL. Filtered restoration deinterlaces recordings flagged as interlaced.
+3. Select your capture card's video and audio inputs. The default for a new card is **1080p at 59.94 fps** (60p). Choose **50 fps** for a PAL converter or **Automatic** for the driver default. Previously saved formats take priority. Filtered restoration deinterlaces recordings flagged as interlaced.
 4. Click **Start preview** and check framing and the audio meter. Preview shows five frames per second and does not play sound through your speakers. If the picture looks stretched horizontally, enable 4:3 correction under Recording and cleanup. Leave it off when the converter adds side bars. Check whether the preview badge recognizes your VCR's blank blue signal.
 5. Rewind. Add a name or notes if you like. Click **Start recording**, wait for the timer or **Waiting for picture**, then press Play on the VCR. Switching from preview reopens the capture card. Start recording first to keep the beginning of the tape.
 6. Record one minute of representative footage. Click **Stop recording**. Check speech sync, motion, framing and audio on both copies. Check space before capturing a full tape. At Balanced quality, budget about 4.4 GB per hour for the 1080p original and roughly 3.3 GB per hour for the restored video. Leave extra space for disc images. Actual sizes depend on the tape.
 7. Once satisfied, rewind and record the full tape. A fresh folder is created for each capture. Stay nearby for the first tape. The software cannot operate the VCR transport.
+
+Tapehouse remembers the last input, automatic breaks, hardware and cleanup settings, and the last tape and checked scenes. It also remembers your disc type, output folder, separate archive and video capacities, and both video resolution choices. If scene boundaries change, check the new selection before creating a disc. New tape names and notes start blank.
 
 ## Record while restoring
 
@@ -99,7 +101,7 @@ In **Library**, select a cleaned clip and click **Compare**. The original plays 
 
 Choose **Library → Restore tape** and select a start time. **Preview 10 seconds** produces a short MP4 and opens it beside the original in the same comparison player. It stays in the tape folder and does not change which clips are selected for a disc. **Restore** makes a fresh version of the full tape or the detected scenes. Only the newest complete render is used for disc creation. Previous files remain available.
 
-**AI restoration** uses a local [DRUNet denoiser](https://github.com/cszn/DPIR) and compares neighboring frames using optical flow. It targets alternating line patterns, short horizontal shifts, dropout streaks and color noise. New restorations and previews process the picture at the captured height. A 1920×1080 input stays at 1920×1080 for picture repair, or 1440×1080 with 4:3 correction enabled. The optional detail model uses a smaller copy to estimate texture and blends that detail into the full-size picture. Existing checkpoints keep their original working size. Full-resolution processing can take longer, and the Blu-ray Video export remains 720p.
+**AI restoration** uses a local [DRUNet denoiser](https://github.com/cszn/DPIR) and compares neighboring frames using optical flow. It targets alternating line patterns, short horizontal shifts, dropout streaks and color noise. New restorations and previews process the picture at the captured height. A 1920×1080 input stays at 1920×1080 for picture repair, or 1440×1080 with 4:3 correction enabled. The optional detail model uses a smaller copy to estimate texture and blends that detail into the full-size picture. Existing checkpoints keep their original working size. Full-resolution processing can take longer. You can choose 720p or 1080p when exporting restored clips to Blu-ray.
 
 Mild softening is possible. Full-frame tearing, missing fields or severe tracking damage may require a better playback signal or a time base corrector before capture. **Fast restoration** keeps motion and line repair with a lighter filter. **No picture filters** skips picture repair. Select a small bottom trim only for persistent tracking noise along the bottom edge.
 
@@ -107,7 +109,13 @@ Mild softening is possible. Full-frame tearing, missing fields or severe trackin
 
 ## Create a Blu-ray
 
-Choose a finished tape in Library and click **Create disc**. Select an output folder on a drive with room for the images and temporary files.
+Choose a tape in **Library** and click **Create disc**. Select an output folder on a drive with room for the images and temporary files.
+
+For a single playable disc of the original footage, choose **Blu-ray Video · Originals only**. Check the scenes you want and click **Create disc image**, then **Burn Originals.iso**. You can do this as soon as the recording is saved, even if you never restore it. Tapehouse uses the scene times shown in the library, so gaps skipped by automatic breaks stay out of the movie. It encodes the selected video and audio from `Original.mkv` for Blu-ray playback and leaves the file unchanged.
+
+**1080p originals** and **1080p restored clips** are both on by default. Tapehouse encodes the movie at 1920×1080 progressive, 59.94 fps (often called 60p) or 50 fps for PAL. For a two-disc set, choose each disc’s resolution independently. Changing the export resolution leaves the library files unchanged.
+
+This high frame rate at 1080p falls outside [standard Blu-ray Video](https://us.blu-raydisc.com/wp-content/uploads/sites/2/2019/09/bdj_gem_application_definition-15496.pdf#page=18). Some players may reject the disc or show only the menus. Try a rewritable BD-RE on your player first. Uncheck the 1080p option for either disc to use standard 720p playback at the same frame rate. To preserve the exact source file, including a true 60.000 fps recording, use a data archive.
 
 The **Disc burner** panel checks the connected drive and Windows recording access separately. Click **Refresh** after connecting a drive or inserting media. If Windows denies write access, ISO creation still works. The Windows account needs write access to the optical device for the burner to recognize it. Tapehouse opens the Windows burner with your ordinary permissions. Opening an ISO never starts a burn.
 
@@ -116,15 +124,18 @@ For the [ASUS BW-16D1X-U](https://www.asus.com/us/motherboards-components/optica
 | Format | Contents | Capacities |
 | --- | --- | --- |
 | Archive | UDF data images with original, cleaned clips, metadata, checksums and restore script | 25, 50 or 100 GB |
-| Blu-ray Video | Restored clips in 720p with stereo AC-3, interactive menus and a chapter for each selected clip | 25 or 50 GB |
+| Blu-ray Video · Originals only | Originals.iso with original scenes in 1080p or optional 720p, stereo AC-3, interactive menus and chapters | 25 or 50 GB |
+| Blu-ray Video · Restored clips | Restored clips in 1080p or optional 720p with stereo AC-3, interactive menus and a chapter for each selected clip | 25 or 50 GB |
 | Two Blu-ray discs | Originals.iso and Restored.iso with matching menus, scene order and chapter starts | 25 or 50 GB per disc |
 
 ### Design and preview a video menu
 
+Every new video disc has **1080p menus**, including discs with a 720p movie. The static menu pages use 23.976 fps independently of the movie. Rebuild an ISO to update an existing design. If you saved a custom photo with an earlier version, choose the original photo again for the sharpest background.
+
 1. Choose **Blu-ray Video** or **Two Blu-ray discs**. Check the clips you want, then click **Menu & preview**. Every new video disc gets a menu, even if you skip the editor.
-2. Set the disc title and choose Midnight, Evergreen or Plum. **Choose photo** fits a local picture to the 16:9 background. **Reset** returns to the first selected scene. Both discs use thumbnails from the restored clips.
+2. Set the disc title and choose Midnight, Evergreen or Plum. **Choose photo** fits a local picture to the 16:9 background. **Reset** returns to the first selected scene. **Originals only** uses the original recording for previews and thumbnails. A two-disc set uses restored thumbnails on both discs so the menus match.
 3. Under **Scene details**, pick a scene and click **Review & choose thumbnail**. Click any of the eight pictures to jump through a long scene. Press **Play** to listen for clues, then type a scene title and optional date or occasion while watching. **Next untitled** jumps to the next scene that still needs a name.
-4. Drag the timeline or click **Freeze frame** during playback. For long clips, change **Whole scene** to **1 minute** or **10 seconds** to zoom the timeline and pictures around the current frame. Use **← Frame** and **Frame →** to step one frame at a time. The arrow keys also work with the timeline focused. Click **Use this frame** to update the small picture on the left. **Show current thumbnail** returns to your choice. The lower **Reset** restores the automatic picture. The video selector switches playback between versions for a two-disc set. Still pictures always come from the restored clip so both menus match.
+4. Drag the timeline or click **Freeze frame** during playback. For long clips, change **Whole scene** to **1 minute** or **10 seconds** to zoom the timeline and pictures around the current frame. Use **← Frame** and **Frame →** to step one frame at a time. The arrow keys also work with the timeline focused. Click **Use this frame** to update the small picture on the left. **Show current thumbnail** returns to your choice. The lower **Reset** restores the automatic picture. The video selector switches playback between versions for a two-disc set.
 5. Click **Back** to see the updated menu. Use the mouse, on-screen controls, or click the preview and use arrow keys and Enter. **Play All** plays the clips in order. **Scene Selection** shows up to six clips per page. Selecting a scene plays only that scene and returns to its page. In the preview, Space pauses, Backspace goes back and M opens the top menu. On the disc use the player's Top Menu command or the on-screen Back button. Physical return keys vary by player.
 6. Click **Save menu**, then create the images. Tapehouse stores the design, scene labels, thumbnail frame numbers and a fitted copy of your chosen photo in **DiscMenu.json** in the tape folder. Scene choices follow the original time ranges when restored clips are regenerated. Back up this settings file separately if you want to edit the menu again after restoring a data archive. Saved menu changes apply when you create new images.
 
