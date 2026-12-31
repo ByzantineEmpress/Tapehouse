@@ -11,12 +11,18 @@ from unittest.mock import Mock, patch
 
 import cv2 as cv
 import numpy as np
+from win32com.shell import shell, shellcon
 
 import app
 import comparison
 import discs
 import engine as e
 import restoration as restore
+
+
+def seven_zip():
+    folder = shell.SHGetFolderPath(0, shellcon.CSIDL_PROGRAM_FILES, None, 0)
+    return Path(folder) / "7-Zip/7z.exe"
 
 
 class TapeTests(unittest.TestCase):
@@ -523,7 +529,7 @@ class TapeTests(unittest.TestCase):
             )
             self.assertEqual(list(single.iterdir()), [single / "Originals.iso"])
             self.assertEqual(orig.read_bytes(), before)
-            seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
+            seven = seven_zip()
             if not seven.exists():
                 return
             menu_streams = []
@@ -1085,7 +1091,7 @@ class TapeTests(unittest.TestCase):
             editor.save()
             self.assertTrue((tape / "DiscMenu.json").is_file())
             w.dest.setText(d)
-            seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
+            seven = seven_zip()
             originals = w.kind.findData("originals")
             restored = w.kind.findData("video")
             for kind in [originals, 0, restored]:

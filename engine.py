@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import numpy as np
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 APP_ID = "ByzantineEmpress.Tapehouse"
 
 
