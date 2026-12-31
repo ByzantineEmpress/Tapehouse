@@ -469,7 +469,9 @@ class TapeTests(unittest.TestCase):
                 copy = ex / f"Tape-{n:03}"
                 sp.check_output(["powershell.exe", "-NoProfile", "-File", str(copy / "Restore.ps1")])
                 for path in discs.payload(folder):
-                    self.assertEqual((copy / path.relative_to(folder)).read_bytes(), path.read_bytes())
+                    # Windows may give TEMP an 8.3 alias while clip paths are already resolved.
+                    relative = path.resolve().relative_to(folder.resolve())
+                    self.assertEqual((copy / relative).read_bytes(), path.read_bytes())
 
     def test_two_disc_bluray_selected_clips(self):
         qt = app.QApplication.instance() or app.QApplication([])
