@@ -157,6 +157,8 @@ Open **Menu & preview → Suggest titles**. Manual titles always work. For sugge
 
 Choose **Analyze scene** or **Analyze all**, edit the results and check the suggestions you want. Existing titles start unchecked. Select **Use checked titles**, then **Save menu**. Stop cancels analysis and keeps completed suggestions for review.
 
+**Not enough evidence** means the model could not identify an activity. **No usable reply** means the model failed to return a valid title and explanation. Tapehouse retries an invalid reply once using the same pictures and transcript, then continues with the next scene. Select a missed scene and click **Analyze scene** to retry it individually. For automatic retries on an existing SSH worker, rerun the title helper installation in step 4 below while the worker is idle.
+
 ### Burn or restore an image
 
 Use a writer that explicitly supports the media. For [Verbatim 100 GB M-DISC](https://www.verbatim-europe.com/en/product/43833?country=DK), check for both M-DISC and BDXL writing support. Try a rewritable disc in your specific standalone player before committing write-once media.

@@ -19,6 +19,7 @@ from disc_menu import jpeg_data
 from title_worker import CHUNK, SAMPLE_RATE
 
 REMOTE = b70.REMOTE + "/titles"
+LEGACY_BAD_REPLY = "The local AI did not return a usable suggestion. Try this scene again."
 
 
 def local_worker_command(local_port):
@@ -102,6 +103,9 @@ def packet(process, data):
         raise ValueError("Cannot reach the title worker. Check your analysis settings.")
     message = json.loads(raw)
     if "error" in message:
+        # Older SSH helpers report malformed model output as a fatal error.
+        if message["error"] == LEGACY_BAD_REPLY:
+            return {"result": {"title": "", "reason": LEGACY_BAD_REPLY, "retryable": True}}
         raise ValueError(message["error"])
     return message
 

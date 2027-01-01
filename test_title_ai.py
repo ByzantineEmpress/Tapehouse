@@ -1,4 +1,5 @@
 import io
+import json
 import subprocess as sp  # nosemgrep: gitlab.bandit.B404
 import tempfile
 import threading
@@ -106,15 +107,59 @@ class TitleTests(unittest.TestCase):
             self.assertFalse(result["speech"])
             self.assertEqual(result["title"], "Opening Gifts")
         with (
-            patch.object(title_worker, "local_request", return_value={"choices": []}),
-            self.assertRaises(ValueError),
-        ):
-            title_worker.suggest("local", header, [])
-        with (
             patch.object(title_worker, "local_request", side_effect=ConnectionRefusedError),
             self.assertRaisesRegex(ValueError, "offline"),
         ):
             title_worker.vision_model()
+
+    def test_retry_incomplete_reply_without_repeating_transcription(self):
+        header = {"pictures": [[1, "abc"]]}
+        requests = []
+
+        def respond(path, body):
+            requests.append(json.loads(json.dumps(body)))
+            if len(requests) == 1:
+                return {"choices": [{"finish_reason": "length", "message": {"content": None}}]}
+            content = '```json\n{"title":"Lake Day","reason":"Boats on the lake."}\n```'
+            return {"choices": [{"message": {"content": content}}]}
+
+        with patch.object(title_worker, "local_request", side_effect=respond):
+            result = title_worker.suggest("local", header, [(5, "A boat!")])
+        self.assertEqual(result["title"], "Lake Day")
+        self.assertTrue(result["speech"])
+        first, retry = requests
+        self.assertGreater(retry["max_tokens"], first["max_tokens"])
+        self.assertEqual(first["messages"][1]["content"], retry["messages"][1]["content"][:-1])
+
+    def test_unusable_reply_is_distinct_from_no_evidence_and_server_failure(self):
+        header = {"pictures": [[1, "abc"]]}
+        with patch.object(title_worker, "local_request", return_value={"choices": []}) as request:
+            result = title_worker.suggest("local", header, [])
+            self.assertEqual(request.call_count, 2)
+            self.assertTrue(result["retryable"])
+            self.assertEqual(result["title"], "")
+            self.assertEqual(result["frames"], 1)
+        empty = '{"title":"","reason":"Blank frames."}'
+        reply = {"choices": [{"message": {"content": empty}}]}
+        with patch.object(title_worker, "local_request", return_value=reply) as request:
+            result = title_worker.suggest("local", header, [])
+            self.assertFalse(result.get("retryable"))
+            self.assertEqual(result["title"], "")
+            request.assert_called_once()
+        with patch.object(title_worker, "local_request", side_effect=ConnectionRefusedError) as request:
+            with self.assertRaises(ConnectionRefusedError):
+                title_worker.suggest("local", header, [])
+            request.assert_called_once()
+
+    def test_legacy_worker_reply(self):
+        remote = Mock()
+        remote.stdout.readline.side_effect = [
+            json.dumps({"error": title_ai.LEGACY_BAD_REPLY}),
+            json.dumps({"error": "Server offline"}),
+        ]
+        self.assertTrue(title_ai.packet(remote, b"")["result"]["retryable"])
+        with self.assertRaisesRegex(ValueError, "Server offline"):
+            title_ai.packet(remote, b"")
 
     @patch("title_dialog.QSettings")
     def test_review_suggestions(self, settings):
@@ -147,6 +192,14 @@ class TitleTests(unittest.TestCase):
             "speech": True,
             "frames": 5,
         }
+        failed = {"title": "", "reason": "Incomplete reply.", "retryable": True}
+        with patch.object(title_ai, "analyze", side_effect=[failed, suggestion]):
+            dialog.all.click()
+            finish()
+            self.assertIn("01", dialog.status.text())
+            self.assertIn("Incomplete reply", dialog.reason.text())
+            self.assertFalse(dialog.checks[0].isEnabled())
+            self.assertEqual(dialog.edits[1].text(), "Opening Gifts")
         with patch.object(title_ai, "analyze", return_value=suggestion) as analyze:
             dialog.all.click()
             finish()
@@ -160,6 +213,16 @@ class TitleTests(unittest.TestCase):
             dialog.one.click()
             finish()
             self.assertEqual(analyze.call_args.args[1], "Tape notes")
+            self.assertNotIn("Incomplete reply", dialog.reason.text())
+        with patch.object(title_ai, "analyze", return_value=failed):
+            dialog.all.click()
+            finish()
+            self.assertEqual(dialog.selections(), {0: "Opening Gifts", 1: "Presents"})
+        with patch.object(title_ai, "analyze", side_effect=ValueError("Server offline")) as analyze:
+            dialog.all.click()
+            finish()
+            self.assertIn("Server offline", dialog.status.text())
+            analyze.assert_called_once()
         with patch.object(title_ai, "analyze", side_effect=InterruptedError):
             dialog.all.click()
             finish()

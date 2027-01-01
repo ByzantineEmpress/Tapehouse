@@ -44,6 +44,7 @@ class TitleDialog(QDialog):
         self.resize(880, 585)
         self.tracks = editor.tracks
         self.results = editor.suggestions
+        self.failures = {}
         self.context = "\n".join(str(editor.data.get(k) or "") for k in ("title", "notes")).strip()
         self.titles = [editor.fields(i).get("title", "") for i in range(len(self.tracks))]
         self.stop = None
@@ -169,7 +170,9 @@ class TitleDialog(QDialog):
         row = self.table.currentRow()
         self.one.setText(f"Analyze scene {row + 1:02}")
         result = self.results.get(row)
-        if result:
+        if row in self.failures:
+            self.reason.setText(self.failures[row])
+        elif result:
             speech = (
                 "Pictures only"
                 if result.get("pictures_only")
@@ -185,8 +188,17 @@ class TitleDialog(QDialog):
         self.apply.setEnabled(self.stop is None and any(c.isChecked() for c in self.checks))
 
     def show_result(self, row, result):
-        self.results[row] = result
         edit = self.edits[row]
+        if result.get("retryable"):
+            # Keep a previous suggestion, manual edits and the user's checkbox.
+            self.failures[row] = result["reason"]
+            edit.setPlaceholderText("No usable reply · try again")
+            edit.setToolTip(result["reason"])
+            self.describe()
+            return
+        self.failures.pop(row, None)
+        edit.setToolTip("")
+        self.results[row] = result
         edit.setText(result["title"])
         edit.setPlaceholderText("Not enough evidence")
         self.checks[row].setEnabled(bool(result["title"]))
@@ -219,6 +231,7 @@ class TitleDialog(QDialog):
         tracks = self.tracks
 
         def work():
+            failed = []
             for n, row in enumerate(rows, 1):
                 prefix = f"Scene {row + 1:02}  ·  {n} of {len(rows)}  ·  "
                 try:
@@ -238,8 +251,17 @@ class TitleDialog(QDialog):
                 except (ValueError, OSError, RuntimeError, TypeError, AttributeError) as exc:
                     events.done.emit(prefix + str(exc))
                     return
+                if result.get("retryable"):
+                    failed.append(f"{row + 1:02}")
                 events.suggestion.emit(row, result)
-            events.done.emit("Review the checked titles. Save menu in the editor to keep your changes.")
+            if failed:
+                label = "scene" if len(failed) == 1 else "scenes"
+                scenes = ", ".join(failed[:10])
+                if len(failed) > 10:
+                    scenes += f" and {len(failed) - 10} more"
+                events.done.emit(f"No usable reply for {label} {scenes}. Select a scene to retry it.")
+            else:
+                events.done.emit("Review the checked titles. Save menu in the editor to keep your changes.")
 
         QThreadPool.globalInstance().start(work)
 
