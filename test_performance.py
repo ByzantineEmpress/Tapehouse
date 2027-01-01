@@ -178,10 +178,14 @@ class PerformanceTests(unittest.TestCase):
                 self.assertEqual(window.selected_disc_clips(), [1])
                 self.assertIn("Originals.iso", window.estimate.text())
                 self.assertIn("00:00:05", window.estimate.text())
+                self.assertEqual(window.space_left.text(), "24.73 GB left")
+                self.assertIn("0.27 of 25 GB", window.space_used.text())
                 self.assertTrue(window.menu_button.isEnabled())
                 self.assertFalse(window.capacity.model().item(2).isEnabled())
                 self.assertTrue(window.create.isEnabled())
                 window.set_disc_checks(False)
+                self.assertEqual(window.space_bar.value(), 0)
+                self.assertEqual(window.space_left.text(), "25.00 GB left")
                 self.assertFalse(window.create.isEnabled())
                 self.assertFalse(window.menu_button.isEnabled())
                 window.set_disc_checks(True)
@@ -195,6 +199,7 @@ class PerformanceTests(unittest.TestCase):
                 self.assertIn("59.94 fps", window.restored_1080p.text())
                 window.kind.setCurrentIndex(window.kind.findData("both"))
                 self.assertEqual(window.disc_hd_options(), (True, True))
+                self.assertEqual(window.space_left.text(), "24.74 GB left per disc")
                 window.original_1080p.setChecked(False)
                 self.assertIn("720p originals + 1080p restored", window.estimate.text())
                 window.restored_1080p.setChecked(False)
@@ -233,6 +238,49 @@ class PerformanceTests(unittest.TestCase):
                 reopened.refresh_library()
                 self.assertEqual(reopened.selected_disc_clips(), [0, 1])
 
+    def test_video_capacity_tracks_authoring_limit(self):
+        for capacity in [25 * discs.GB, 50 * discs.GB]:
+            limit = discs.max_video_seconds(capacity)
+            kbps, used = discs.video_budget(capacity, 3600)
+            self.assertEqual(kbps, discs.MAX_VIDEO_KBPS)
+            self.assertAlmostEqual(used / discs.GB, 9.033, places=3)
+            for duration in (3600, limit / 2, limit):
+                kbps, used = discs.video_budget(capacity, duration)
+                self.assertLessEqual(used, capacity)
+                self.assertEqual(kbps, discs.video_bitrate(capacity, duration))
+            self.assertGreater(discs.video_budget(capacity, limit + 1)[1], capacity)
+            with self.assertRaisesRegex(ValueError, "too long"):
+                discs.video_bitrate(capacity, limit + 1)
+
+    def test_archive_meter_uses_last_volume_and_file_placement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = QSettings(str(Path(tmp) / "prefs.ini"), QSettings.IniFormat)
+            prefs.setValue("folder", tmp)
+            folder = Path(tmp) / "Tape"
+            folder.mkdir()
+            (folder / "Original.mkv").touch()
+            engine.save(folder, {
+                "title": "Test", "created": "2026-01-01", "status": "Ready", "mode": "Demo",
+                "video": "Demo", "notes": "", "cleaned": ["a.mp4"], "cleaned_ranges": [[0, 1]],
+            })
+            with (
+                patch.object(app, "open_settings", return_value=prefs),
+                patch.object(engine, "devices", return_value=([], [])),
+                patch.object(app.Window, "refresh_writer"),
+            ):
+                window = app.Window()
+                self.addCleanup(window.close)
+                window.refresh_library()
+                self.assertEqual(window.space_left.text(), "Space unavailable")
+                sizes = [(folder / "Original.mkv", 18 * discs.GB), (folder / "a.mp4", 9 * discs.GB)]
+                with patch.object(discs.ArchiveEstimate, "sizes_for", return_value=sizes):
+                    window.estimate_disc()
+                    self.assertIn("disc 2 of 2", window.space_note.text())
+                    self.assertEqual(window.space_left.text(), "15.74 GB left")
+                    window.capacity.setCurrentIndex(1)
+                    self.assertEqual(window.space_left.text(), "22.74 GB left")
+                    self.assertTrue(window.space_note.isHidden())
+
     def test_multiple_tapes_selection_order_and_combined_capacity(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefs = QSettings(str(Path(tmp) / "prefs.ini"), QSettings.IniFormat)
@@ -269,10 +317,22 @@ class PerformanceTests(unittest.TestCase):
                     window.add_tapes.click()
                 self.assertEqual(window.disc_selection(), [(a, [0, 1]), (b, [0, 1])])
                 self.assertIn("too long", window.estimate.text())
+                self.assertIn("GB over", window.space_left.text())
+                self.assertEqual(window.space_bar.property("state"), "over")
+                self.assertEqual(window.space_bar.value(), window.space_bar.maximum())
                 self.assertFalse(window.create.isEnabled())
                 window.capacity.setCurrentIndex(1)
                 self.assertTrue(window.create.isEnabled())
+                self.assertEqual(window.space_bar.property("state"), "reduced")
+                self.assertIn("Bitrate reduced", window.space_note.text())
+                self.assertIn("of 50 GB", window.space_used.text())
                 window.disc_clips.item(1).setCheckState(Qt.Unchecked)
+                window.disc_list.setCurrentRow(0)
+                window.disc_clips.item(1).setCheckState(Qt.Unchecked)
+                self.assertEqual(window.space_bar.property("state"), "normal")
+                self.assertEqual(window.space_left.text(), "49.72 GB left")
+                window.disc_clips.item(1).setCheckState(Qt.Checked)
+                window.disc_list.setCurrentRow(1)
                 window.tape_up.click()
                 window.disc_list.setCurrentRow(1)
                 window.disc_clips.item(0).setCheckState(Qt.Unchecked)

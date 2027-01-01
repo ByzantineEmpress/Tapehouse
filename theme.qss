@@ -54,6 +54,10 @@ QTableWidget#titles QHeaderView::section { background:#25292e; padding:8px; bord
 QTableWidget#titles QLineEdit { margin:3px 5px; padding:6px; }
 QTableWidget#titles QCheckBox { padding-left:21px; }
 QFrame#progressPanel { background:#202328; border:1px solid #35383d; border-radius:12px; }
+QProgressBar#discSpace { background:#383e46; border:none; border-radius:5px; min-height:10px; max-height:10px; }
+QProgressBar#discSpace::chunk { background:#85d9ba; border-radius:5px; }
+QProgressBar#discSpace[state="reduced"]::chunk { background:#f0be73; }
+QProgressBar#discSpace[state="over"]::chunk { background:#ff755e; }
 QProgressBar#taskProgress { background:#2d3138; border:none; border-radius:5px; min-height:10px; max-height:10px; }
 QProgressBar#taskProgress::chunk { background:#ff755e; border-radius:5px; }
 QLabel#percent { font-family:"Consolas"; font-size:15px; font-weight:700; color:#ff8a74; }

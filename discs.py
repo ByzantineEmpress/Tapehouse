@@ -25,6 +25,7 @@ from engine import (
     clip_status_badge,
     load,
     run,
+    scene_input,
     scene_ranges,
     timestamp,
 )
@@ -34,6 +35,13 @@ GB = 1_000_000_000
 RESERVE = 256_000_000
 BLOCK = 4 * 1024 * 1024
 DEFAULT_1080P = True
+MAX_VIDEO_KBPS = 16000
+MIN_VIDEO_KBPS = 3000
+AUDIO_KBPS = 384
+STREAM_FRACTION = 0.84  # Allow for transport packets, mux overhead and encoder variation.
+VIDEO_TOO_LONG = (
+    "Selected clips are too long for this disc at the minimum quality. Choose a larger disc or fewer clips."
+)
 
 
 def optical_profiles(letter):
@@ -164,8 +172,14 @@ class ArchiveEstimate:
         return archive_totals(self.sizes_for(selected), budget)
 
 
+def archive_usage(files, budget):
+    """Payload bytes per volume, using the same file placement as the archive writer."""
+    return [sum(length for _, _, _, length in volume) for volume in _pack(files, budget)]
+
+
 def archive_totals(files, budget):
-    return len(_pack(files, budget)), sum(size for _, size in files)
+    volumes = archive_usage(files, budget)
+    return len(volumes), sum(volumes)
 
 
 def plan(files, budget):
@@ -397,13 +411,24 @@ class VideoTape:
         self.chapters = list(accumulate(self.durations, initial=0))[:-1]
 
 
-def video_bitrate(capacity, duration):
-    # Reserve room for transport packets, AC-3, mux overhead and encoder variation.
+def max_video_seconds(capacity):
+    return (capacity - RESERVE) * 8 * STREAM_FRACTION / ((MIN_VIDEO_KBPS + AUDIO_KBPS) * 1000)
+
+
+def video_budget(capacity, duration):
+    """Return target video kb/s and estimated bytes needed, even when the selection is too long."""
     if not 0 < duration < math.inf:
         raise ValueError("Select clips with valid start and end times.")
-    kbps = min(16000, math.floor((capacity - RESERVE) * 8 * 0.84 / duration / 1000) - 384)
-    if kbps < 3000:
-        raise ValueError("Selected clips are too long for this disc at the minimum quality. Choose a larger disc or fewer clips.")
+    available = math.floor((capacity - RESERVE) * 8 * STREAM_FRACTION / duration / 1000) - AUDIO_KBPS
+    kbps = max(MIN_VIDEO_KBPS, min(MAX_VIDEO_KBPS, available))
+    required = RESERVE + round(duration * (kbps + AUDIO_KBPS) * 1000 / 8 / STREAM_FRACTION)
+    return kbps, required
+
+
+def video_bitrate(capacity, duration):
+    kbps, required = video_budget(capacity, duration)
+    if required > capacity:
+        raise ValueError(VIDEO_TOO_LONG)
     return kbps
 
 
@@ -425,7 +450,7 @@ def encode_title(tape, d, target, source_kind, full_hd, kbps, stop, emit):
         parts = []
         joins = []
         for k, (a, b) in enumerate(tape.ranges):
-            inputs += ["-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(tape.original.resolve())]
+            inputs += scene_input(tape.original.resolve(), (a, b))
             parts.append(f"[{k}:v]setpts=PTS-STARTPTS,{scale_vf}[v{k}]")
             parts.append(
                 f"[{k}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{k}]"
@@ -506,7 +531,7 @@ def encode_title(tape, d, target, source_kind, full_hd, kbps, stop, emit):
             "-ar",
             "48000",
             "-b:a",
-            "384k",
+            f"{AUDIO_KBPS}k",
             "-streamid", "0:4113", "-streamid", "1:4352",
             "-f", "mpegts", "-mpegts_m2ts_mode", "1", "-mpegts_pmt_start_pid", "256",
             target,
@@ -530,7 +555,7 @@ def playable(tapes, menu, output, capacity, stop, emit, source_kind, iso_name, l
 
     duration = sum(sum(t.durations) for t in tapes)
     kbps = video_bitrate(capacity, duration)
-    if shutil.disk_usage(output).free < duration * (kbps + 384) * 1000 / 8 * 2.4 + RESERVE:
+    if shutil.disk_usage(output).free < duration * (kbps + AUDIO_KBPS) * 1000 / 8 * 2.4 + RESERVE:
         raise ValueError("Not enough free space for the Blu-ray streams and disc image.")
     with tempfile.TemporaryDirectory(dir=output) as temp:
         d = Path(temp).resolve()

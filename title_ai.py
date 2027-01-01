@@ -156,19 +156,13 @@ def analyze(track, context, stop, progress, *, local_port=None, model=""):
             progress("Sampling pictures across the scene…")
             header = {"context": context[:800], "pictures": samples(track, stop)}
             packet(remote, json.dumps(header).encode())
-            interval = []
-            if track.span:
-                start, end = track.span
-                interval = ["-ss", f"{start:.6f}", "-t", f"{end - start:.6f}"]
             command = engine.FF + [
                 "-v",
                 "error",
                 "-nostdin",
                 "-threads",
                 "1",
-                *interval,
-                "-i",
-                str(track.path),
+                *engine.scene_input(track.path, track.span),
                 "-map",
                 "0:a:0",
                 "-vn",
@@ -188,10 +182,19 @@ def analyze(track, context, stop, progress, *, local_port=None, model=""):
                     elapsed += len(audio) / (2 * SAMPLE_RATE)
                     progress(f"Transcribing through {engine.timestamp(elapsed)}…")
                     packet(remote, audio)
-                if decoder.wait() or not elapsed:
-                    raise ValueError("Cannot decode this scene’s audio. Check the recording.")
-            progress("Comparing pictures and speech…")
-            return packet(remote, b"")["result"]
+                status = decoder.wait()
+            if stop.is_set():
+                raise InterruptedError
+            # The worker already has the pictures. End the audio stream even if
+            # the interval is empty, so one silent scene cannot stop Analyze all.
+            progress("Comparing pictures and speech…" if elapsed else "No audio available. Reviewing pictures…")
+            result = packet(remote, b"")["result"]
+            if not elapsed:
+                result["pictures_only"] = True
+                result["audio_warning"] = "Audio unavailable"
+            elif status:
+                result["audio_warning"] = "Audio incomplete"
+            return result
     except (OSError, ValueError, KeyError, sp.SubprocessError) as exc:
         if stop.is_set():
             raise InterruptedError from exc

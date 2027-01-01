@@ -115,7 +115,7 @@ To put **several tapes on one playable disc**, choose **Add tapes…**, check th
 
 - Select a tape under **Tapes on this disc** to check its clips. **All** and **None** apply to that tape. Include at least one clip from each tape.
 - Use **Move up** and **Move down** to set playback order. **Remove** takes a tape off the disc and leaves the recording in your library. Tapehouse remembers the list, order and checked clips.
-- Check the combined runtime and target bitrate. Longer collections may reduce picture quality. If they exceed the minimum bitrate budget, choose a larger disc or fewer clips.
+- The space meter updates as you add tapes, check clips or change disc capacity. It estimates remaining space per disc, allowing for audio, menus and encoding overhead. Amber means Tapehouse reduced the bitrate to fit and shows how much more time can fit at minimum quality. Red means you need a larger disc or fewer clips. For archives spanning several discs, the meter shows the last disc.
 - Open **Menu & preview**. **Play All** follows the list, **Tape Selection** plays one tape’s checked clips, and **Scene Selection** plays one scene. Tapehouse keeps the menu for this combination of tapes in the library’s `.disc-menus` folder, separately from individual tape menus.
 
 For a single playable disc of the original footage, choose **Blu-ray Video · Originals only**. Check the scenes you want and click **Create disc image**, then **Burn Originals.iso**. You can do this as soon as the recording is saved, even if you never restore it. Tapehouse uses the scene times shown in the library, so gaps skipped by automatic breaks stay out of the movie. It encodes the selected video and audio from `Original.mkv` for Blu-ray playback and leaves the file unchanged.
@@ -153,7 +153,7 @@ The preview plays local source files. Actual playback depends on the player. Ope
 Open **Menu & preview → Suggest titles**. Manual titles always work. For suggestions, choose one of these options.
 
 - **This PC · pictures** works with a local OpenAI-compatible vision server. Load a vision model, enter the loopback port and optionally the model ID. A blank ID uses the first entry from `/v1/models`. The server must accept image data URLs and JSON responses at `/v1/chat/completions` without an API key. Tapehouse sends sampled images and any selected notes to `127.0.0.1` only. Choose a server that processes them locally.
-- **SSH worker · pictures and speech** sends sampled images, mono audio and any selected notes to your configured worker. It transcribes speech with faster-whisper, then calls the vision server on that computer. See [Optional SSH worker](#optional-ssh-worker).
+- **SSH worker · pictures and speech** sends sampled images, mono audio and any selected notes to your configured worker. It transcribes speech with faster-whisper, then calls the vision server on that computer. If a scene has no readable audio, Tapehouse labels the suggestion as pictures only and continues analyzing the remaining scenes. See [Optional SSH worker](#optional-ssh-worker).
 
 Choose **Analyze scene** or **Analyze all**, edit the results and check the suggestions you want. Existing titles start unchecked. Select **Use checked titles**, then **Save menu**. Stop cancels analysis and keeps completed suggestions for review.
 

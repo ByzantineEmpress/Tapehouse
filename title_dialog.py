@@ -175,6 +175,8 @@ class TitleDialog(QDialog):
                 if result.get("pictures_only")
                 else ("Speech detected" if result["speech"] else "No clear speech")
             )
+            if warning := result.get("audio_warning"):
+                speech = f"{speech}  ·  {warning}"
             self.reason.setText(f"{result['frames']} pictures  ·  {speech}  ·  {result['reason']}")
         else:
             self.reason.setText("Select a scene to see what the AI noticed.")
@@ -228,7 +230,8 @@ class TitleDialog(QDialog):
                         local_port=port,
                         model=model,
                     )
-                    result["pictures_only"] = local
+                    if local:
+                        result["pictures_only"] = True
                 except InterruptedError:
                     events.done.emit("Stopped. Completed suggestions are available for review.")
                     return

@@ -1,13 +1,19 @@
+import io
+import subprocess as sp  # nosemgrep: gitlab.bandit.B404
+import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from fractions import Fraction
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QDialog
 
+import engine
 import title_ai
 import title_worker
 from title_dialog import TitleDialog
@@ -27,6 +33,53 @@ class TitleTests(unittest.TestCase):
         stop.set()
         with self.assertRaises(InterruptedError):
             title_ai.analyze(track, "", stop, self.fail)
+
+    def test_scene_audio_at_start_and_missing_audio(self):
+        # Exercise the actual decoder with a delayed first picture. No SSH traffic.
+        remote = Mock()
+        real_child = title_ai.child
+        commands = []
+
+        def child(command, stop, **kwargs):
+            if kwargs.get("remote"):
+                remote.stdout = io.BytesIO(b'{"ready":true}\n')
+                return nullcontext(remote)
+            commands.append(command)
+            return real_child(command, stop)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(title_ai.b70, "require_host", return_value="mock"),
+            patch.object(title_ai, "child", side_effect=child),
+            patch.object(title_ai, "samples", return_value=[]),
+            patch.object(title_ai, "packet", side_effect=lambda *_: {"result": {}}) as packet,
+        ):
+            path = Path(tmp) / "Original.mkv"
+            silent = Path(tmp) / "silent.mp4"
+            sp.run(
+                engine.FF + [
+                    "-v", "error", "-itsoffset", "0.6", "-f", "lavfi", "-i", "color=s=160x90:r=25:d=3",
+                    "-f", "lavfi", "-i", "sine=r=48000:d=3",
+                    "-c:v", "libx264", "-c:a", "flac", str(path), "-an", "-c:v", "libx264", str(silent),
+                ],
+                check=True, creationflags=engine.HIDDEN,
+            )
+            for span in [(0.0, 1.0), (1.5, 2.5)]:
+                packet.reset_mock()
+                result = title_ai.analyze(Mock(path=path, span=span), "", threading.Event(), lambda _: None)
+                self.assertEqual("-ss" in commands[-1], span[0] > 0)
+                self.assertFalse(result.get("pictures_only"))
+                self.assertEqual(packet.call_args.args[1], b"")
+                audio = b"".join(call.args[1] for call in packet.call_args_list[1:-1])
+                self.assertAlmostEqual(len(audio), 2 * title_worker.SAMPLE_RATE, delta=50)
+                self.assertTrue(any(audio))
+
+            packet.reset_mock()
+            result = title_ai.analyze(Mock(path=silent, span=None), "", threading.Event(), lambda _: None)
+            self.assertTrue(result["pictures_only"])
+            self.assertEqual(result["audio_warning"], "Audio unavailable")
+            self.assertEqual(packet.call_count, 2)
+            self.assertEqual(packet.call_args.args[1], b"")
 
     def test_speech_budget_and_context(self):
         lines = [(n, "a long sentence " * 8) for n in range(400)]

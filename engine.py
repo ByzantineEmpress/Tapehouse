@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import numpy as np
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 APP_ID = "ByzantineEmpress.Tapehouse"
 
 
@@ -1242,6 +1242,18 @@ def clean(
         result = dest
     shutil.rmtree(job_dir, ignore_errors=True)
     return result
+
+
+def scene_input(path, span=None):
+    """FFmpeg input arguments for a whole clip or an interval on the original tape."""
+    args = []
+    if span is not None:
+        start, end = span
+        # Seeking to zero in a captured MKV can skip audio before the first video keyframe.
+        if start > 0:
+            args.extend(["-ss", f"{start:.6f}"])
+        args.extend(["-t", f"{end - start:.6f}"])
+    return [*args, "-i", str(path)]
 
 
 def scene_ranges(data):

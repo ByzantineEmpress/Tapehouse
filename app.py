@@ -2079,6 +2079,23 @@ class Window(QMainWindow):
         guide, ui = panel(22, 12)
         self.add_tapes = button("Add tapes…", self.pick_disc_tapes, style="track")
         ui.addLayout(row(label("Tapes on this disc", "heading"), None, self.add_tapes))
+        space = box(False, 6)
+        self.space_left = label("", "subhead")
+        self.space_used = label("", "hint")
+        space.addLayout(row(self.space_left, None, self.space_used))
+        self.space_bar = QProgressBar()
+        self.space_bar.setObjectName("discSpace")
+        self.space_bar.setRange(0, 1000)
+        self.space_bar.setTextVisible(False)
+        self.space_bar.setAccessibleName("Estimated Blu-ray space used")
+        self.space_bar.setToolTip(
+            "Estimated usage includes reserved space for disc structures and, for video, "
+            "audio and encoding overhead. The final ISO size can vary."
+        )
+        space.addWidget(self.space_bar)
+        self.space_note = label("", "hint", True)
+        space.addWidget(self.space_note)
+        ui.addLayout(space)
         self.disc_list = QListWidget()
         self.disc_list.setAccessibleName("Tapes in playback order")
         self.disc_list.setObjectName("compactList")
@@ -2367,6 +2384,52 @@ class Window(QMainWindow):
         except (OSError, ValueError, KeyError, IndexError) as exc:
             QMessageBox.warning(self, "Cannot open disc menu", str(exc))
 
+    def show_disc_space(self, used, *, volumes=1, reduced=False, duration=0):
+        if used is None:
+            self.space_bar.setValue(0)
+            self.space_bar.setAccessibleDescription("Space unavailable")
+            self.space_left.setText("Space unavailable")
+            self.space_used.clear()
+            self.space_note.hide()
+            return
+        capacity = self.gb() * discs.GB
+        remaining = capacity - used
+        note = ""
+        if volumes > 1:
+            note = f"Showing archive disc {volumes} of {volumes}."
+        elif remaining < 0:
+            note = "Over capacity even at the minimum bitrate."
+        elif reduced:
+            extra = max(0, discs.max_video_seconds(capacity) - duration)
+            note = f"Bitrate reduced to fit. Up to {eng.timestamp(extra)} more at minimum quality."
+        amount = abs(remaining) / discs.GB
+        value = "<0.01" if 0 < amount < 0.005 else f"{amount:.2f}"
+        suffix = "over" if remaining < 0 else "left"
+        each = " per disc" if self.disc_mode() == "both" else ""
+        self.space_left.setText(f"{value} GB {suffix}{each}")
+        self.space_used.setText(f"Est. {used / discs.GB:.2f} of {self.gb()} GB")
+        self.space_bar.setValue(min(1000, round(used * 1000 / capacity)))
+        self.space_bar.setAccessibleDescription(self.space_left.text() + ". " + self.space_used.text())
+        state = "over" if remaining < 0 else "reduced" if reduced else "normal"
+        if self.space_bar.property("state") != state:
+            self.space_bar.setProperty("state", state)
+            self.space_bar.style().unpolish(self.space_bar)
+            self.space_bar.style().polish(self.space_bar)
+        self.space_note.setText(note)
+        self.space_note.setVisible(bool(note))
+
+    def estimate_archive_space(self, selection):
+        files = [
+            entry for p, indices in selection if indices
+            for entry in self.archive_estimates[p].sizes_for(indices)
+        ]
+        volumes = discs.archive_usage(files, self.gb() * discs.GB - discs.RESERVE)
+        self.show_disc_space(volumes[-1] + discs.RESERVE, volumes=len(volumes))
+        n = len(volumes)
+        self.estimate.setText(
+            f"{sum(volumes) / discs.GB:.2f} GB   ·   {n} archive disc{'s' if n > 1 else ''}   ·   SHA-256 verification"
+        )
+
     def estimate_disc(self):
         mode = self.disc_mode()
         video = mode != "archive"
@@ -2397,6 +2460,20 @@ class Window(QMainWindow):
         self.menu_button.setEnabled(valid)
         self.create.setText("Create disc images" if mode == "both" else "Create disc image")
         self.create.setEnabled(valid and bool(self.dest.text()))
+        capacity = self.gb() * discs.GB
+        try:
+            if not any(indices for _, indices in selection):
+                self.show_disc_space(0)
+            elif video:
+                kbps, used = discs.video_budget(capacity, duration)
+                self.show_disc_space(used, reduced=kbps < discs.MAX_VIDEO_KBPS, duration=duration)
+            else:
+                self.estimate_archive_space(selection)
+        except (OSError, ValueError) as exc:
+            self.show_disc_space(None)
+            self.create.setEnabled(False)
+            self.estimate.setText(str(exc))
+            return
         if not selection:
             self.estimate.setText("Record or import a tape in the library to enable disc creation.")
         elif not compatible:
@@ -2404,13 +2481,10 @@ class Window(QMainWindow):
         elif missing is not None:
             action = " or remove that tape" if len(selection) > 1 else ""
             self.estimate.setText(f"Select at least one clip from {missing}{action}.")
+        elif video and used > capacity:
+            self.create.setEnabled(False)
+            self.estimate.setText(f"{eng.timestamp(duration)} · {discs.VIDEO_TOO_LONG}")
         elif video:
-            try:
-                kbps = discs.video_bitrate(self.gb() * discs.GB, duration)
-            except ValueError as exc:
-                self.create.setEnabled(False)
-                self.estimate.setText(f"{eng.timestamp(duration)} · {exc}")
-                return
             images = {
                 "both": "2 Blu-ray Video images · Originals.iso + Restored.iso",
                 "originals": "1 Blu-ray Video image · Originals.iso",
@@ -2429,17 +2503,6 @@ class Window(QMainWindow):
                 f"{images} · {eng.timestamp(duration)}{' each' if mode == 'both' else ''} · "
                 f"{resolution} H.264 at {kbps / 1000:g} Mb/s + AC-3 stereo · 1080p menus{note}"
             )
-        else:
-            try:
-                files = [entry for p, indices in selection for entry in self.archive_estimates[p].sizes_for(indices)]
-                n, archive_bytes = discs.archive_totals(files, self.gb() * discs.GB - discs.RESERVE)
-                size = archive_bytes / 1e9
-                self.estimate.setText(
-                    f"{size:.2f} GB   ·   {n} archive disc{'s' if n > 1 else ''}   ·   SHA-256 verification"
-                )
-            except (OSError, ValueError) as exc:
-                self.create.setEnabled(False)
-                self.estimate.setText(str(exc))
 
     def gb(self):
         return [25, 50, 100][self.capacity.currentIndex()]
